@@ -102,7 +102,7 @@ def main() -> int:
 
     hello = {
         "type": "hello",
-        "protocol": 1,
+        "protocol": 2,
         "settings": {
             "voice": "bm_george",
             "tts_speed": 1.0,

@@ -54,7 +54,9 @@ async def run(reader: AsyncIterable[str], writer: Writer, speaker_factory: Speak
     except Exception:
         hello = None
     if not isinstance(hello, Hello) or hello.protocol != protocol.PROTOCOL_VERSION:
-        return _fail(writer, BAD_HELLO, "first line must be a protocol 1 hello with settings", 2)
+        return _fail(
+            writer, BAD_HELLO, "first line must be a protocol 2 hello with valid settings", 2
+        )
 
     def on_speaking(on: bool, turn: int) -> None:
         writer(protocol.encode(Speaking(on=on, turn=turn)))

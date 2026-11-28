@@ -48,11 +48,11 @@ fn main() {
 
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
-        if line.starts_with(r#"{"type":"hello""#) && line.contains(r#""protocol":1"#) {
+        if line.starts_with(r#"{"type":"hello""#) && line.contains(r#""protocol":2"#) {
             if !never_ready {
                 let voice = str_field(&line, "voice").unwrap_or("");
                 out(&format!(
-                    r#"{{"type":"ready","protocol":1,"helper_version":"fake","voice":"{voice}"}}"#
+                    r#"{{"type":"ready","protocol":2,"helper_version":"fake","voice":"{voice}"}}"#
                 ));
             }
         } else if line.starts_with(r#"{"type":"say""#) {

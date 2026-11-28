@@ -16,7 +16,7 @@ use jarvis_helper::install::{self, HelperFiles};
 use jarvis_helper::process::{self, Running};
 use jarvis_helper::supervisor::{Status, StatusFn, Supervisor, VoiceOps, VoiceSlot};
 use jarvis_helper::voice_config::{VoiceConfig, VoiceEngine};
-use jarvis_helper::{HelperSettings, LinkEvent};
+use jarvis_helper::{HelperSettings, LinkEvent, TalkOverSettings};
 use jarvis_voice::model::HttpDownload;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::mpsc;
@@ -51,7 +51,7 @@ pub fn start(
     let ops = Arc::new(AppVoiceOps {
         shared: shared.clone(),
         models_dir: data_dir.join("models"),
-        tts_speed: config.tts_speed,
+        config: config.clone(),
     });
     let app = app.clone();
     let set_status: StatusFn = Arc::new(move |s: Status| {
@@ -194,7 +194,7 @@ async fn wait_ready(rx: &mut mpsc::UnboundedReceiver<LinkEvent>) -> Result<Strin
 struct AppVoiceOps {
     shared: Arc<Shared>,
     models_dir: PathBuf,
-    tts_speed: f32,
+    config: VoiceConfig,
 }
 
 impl AppVoiceOps {
@@ -203,10 +203,24 @@ impl AppVoiceOps {
         let id = self.shared.new_generation();
         let settings = HelperSettings {
             voice: HELPER_VOICE.into(),
-            tts_speed: self.tts_speed,
+            tts_speed: self.config.tts_speed,
             model_path: files.model.to_string_lossy().into_owned(),
             voices_path: files.voices.to_string_lossy().into_owned(),
             output_device: None,
+            first_chunk_max_words: self.config.first_chunk_max_words,
+            // Task 8 maps the real listening and talk-over settings; until then the helper
+            // neither listens nor talks over.
+            listen: None,
+            talk_over: TalkOverSettings {
+                enabled: false,
+                duck_on_speech: self.config.duck_on_speech,
+                duck_volume: self.config.duck_volume,
+                duck_fade_ms: self.config.duck_fade_ms,
+                barge_in_after_ms: self.config.barge_in_after_ms,
+                stop_fade_ms: self.config.stop_fade_ms,
+                resume_if_false_alarm: self.config.resume_if_false_alarm,
+                resume_fade_ms: self.config.resume_fade_ms,
+            },
         };
         let (tx, mut rx) = mpsc::unbounded_channel();
         let phase = Arc::new(Mutex::new(Phase::Starting(tx)));

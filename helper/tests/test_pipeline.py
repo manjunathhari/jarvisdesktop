@@ -414,7 +414,7 @@ async def test_runner_dying_after_ready_makes_the_loop_report_and_return_1():
             return self._gen()
 
         async def _gen(self):
-            yield protocol.encode(Hello(protocol=1, settings=SETTINGS)) + "\n"
+            yield protocol.encode(Hello(protocol=2, settings=SETTINGS)) + "\n"
             await holder[0]._worker.cancel()  # Pipecat ends the pipeline under the helper
             await asyncio.Event().wait()
 
@@ -641,6 +641,23 @@ async def test_a_short_first_say_is_one_piece_and_the_limit_zero_turns_the_split
     await wait_for(lambda: (False, 1) in events)
     await speaker.close()
     assert tts.pieces == [LONG_FIRST]
+
+
+async def test_the_first_chunk_limit_comes_from_the_hello_settings_unless_given_directly():
+    import dataclasses
+
+    events = []
+    tts = RecordingTTS(seconds=0.2)
+    speaker = PipecatSpeaker(
+        lambda on, turn: events.append((on, turn)),
+        tts_factory=lambda _settings: tts,
+        sink_factory=lambda _settings: CollectingSink(),
+    )
+    await speaker.start(dataclasses.replace(SETTINGS, first_chunk_max_words=0))
+    await speaker.say(1, LONG_FIRST)
+    await wait_for(lambda: (False, 1) in events)
+    await speaker.close()
+    assert tts.pieces == [LONG_FIRST]  # 0 from the settings: no short first piece
 
 
 async def test_the_first_piece_plays_without_waiting_for_the_second():

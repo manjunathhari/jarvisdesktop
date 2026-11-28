@@ -20,7 +20,7 @@ from jarvis_voice_helper.protocol import (
 )
 
 SETTINGS = Settings("bm_george", 1.0, "/m/k.onnx", "/m/v.bin", None)
-HELLO = protocol.encode(Hello(protocol=1, settings=SETTINGS))
+HELLO = protocol.encode(Hello(protocol=2, settings=SETTINGS))
 
 
 class FakeReader:
@@ -84,9 +84,10 @@ async def test_ready_follows_hello_then_say_reaches_the_speaker():
     assert [m["type"] for m in out] == ["ready", "speaking", "speaking"]
     assert out[0] == {
         "type": "ready",
-        "protocol": 1,
+        "protocol": 2,
         "helper_version": "1.0.0",
         "voice": "bm_george",
+        "listens": False,
     }
     assert out[1] == {"type": "speaking", "on": True, "turn": 1}
     assert sp.events == ["start", "close"]
@@ -98,15 +99,16 @@ async def test_first_line_not_hello_exits_2_with_bad_hello():
 
 
 async def test_wrong_protocol_number_or_empty_input_is_bad_hello():
-    bad = protocol.encode(Hello(protocol=2, settings=SETTINGS))
-    code, out, _ = await drive([bad])
-    assert code == 2 and out[0]["code"] == "bad_hello"
+    for number in (1, 3):
+        bad = protocol.encode(Hello(protocol=number, settings=SETTINGS))
+        code, out, _ = await drive([bad])
+        assert code == 2 and out[0]["code"] == "bad_hello"
     code, out, _ = await drive([])
     assert code == 2 and out[0]["code"] == "bad_hello"
 
 
 async def test_hello_missing_settings_is_bad_hello():
-    code, out, _ = await drive(['{"type":"hello","protocol":1}'])
+    code, out, _ = await drive(['{"type":"hello","protocol":2}'])
     assert code == 2 and out[0]["code"] == "bad_hello"
 
 
@@ -263,3 +265,30 @@ def test_log_level_in_the_environment_cannot_make_kokoro_log_phonemes(tmp_path):
     assert "Phonemes" not in output
     # The library's own handler writes "DEBUG    [file.py:N] ..." lines; none may get out.
     assert not [line for line in output.splitlines() if line.startswith(("DEBUG", "INFO"))]
+
+
+async def test_a_protocol_1_hello_is_refused_with_bad_hello():
+    code, out, sp = await drive([HELLO.replace('"protocol":2', '"protocol":1')])
+    assert code == 2 and [m["code"] for m in out] == ["bad_hello"] and sp is None
+
+
+async def test_a_hello_with_a_setting_out_of_range_is_bad_hello():
+    bad = HELLO.replace('"tts_speed":1.0', '"tts_speed":2.5')
+    assert bad != HELLO
+    code, out, sp = await drive([bad])
+    assert code == 2 and [m["code"] for m in out] == ["bad_hello"] and sp is None
+
+
+async def test_ready_never_claims_to_listen_in_this_task_and_listen_lines_are_ignored():
+    listening = Settings(
+        "bm_george",
+        1.0,
+        "/m/k.onnx",
+        "/m/v.bin",
+        None,
+        listen=protocol.ListenSettings(enabled=True, whisper_path="/m/w"),
+    )
+    hello = protocol.encode(Hello(protocol=2, settings=listening))
+    code, out, sp = await drive([hello, '{"type":"listen","on":true}', '{"type":"shutdown"}'])
+    assert code == 0 and [m["type"] for m in out] == ["ready"]
+    assert out[0]["listens"] is False and sp.events == ["start", "close"]

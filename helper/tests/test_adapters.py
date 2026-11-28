@@ -145,7 +145,7 @@ def test_no_arguments_runs_the_loop_and_a_bad_hello_exits_2():
 
 def test_missing_model_exits_4_and_stdout_holds_just_the_error_line(tmp_path):
     settings = Settings("bm_george", 1.0, str(tmp_path / "a.onnx"), str(tmp_path / "b.bin"), None)
-    hello = protocol.encode(Hello(protocol=1, settings=settings)).encode() + b"\n"
+    hello = protocol.encode(Hello(protocol=2, settings=settings)).encode() + b"\n"
     # stdin stays open: the helper must still exit on its own
     done = run_child([], stdin=hello, close_stdin=False)
     assert done.returncode == 4, done.stderr

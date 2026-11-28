@@ -77,11 +77,11 @@ impl HelperLink {
             let Ok(line) = std::str::from_utf8(&buf) else {
                 continue;
             };
-            let Ok(msg) = serde_json::from_str::<FromHelper>(line.trim()) else {
+            let Some(msg) = FromHelper::parse_line(line.trim()) else {
                 continue;
             };
             match msg {
-                FromHelper::Ready { helper_version } => {
+                FromHelper::Ready { helper_version, .. } => {
                     on_event(LinkEvent::Ready { helper_version })
                 }
                 FromHelper::Speaking { on } => {
@@ -89,6 +89,11 @@ impl HelperLink {
                     on_event(LinkEvent::Speaking(on));
                 }
                 FromHelper::Error { code, message } => on_event(LinkEvent::Error { code, message }),
+                // Received and dropped until the app listens (Task 8 adds their events). Never
+                // log `Heard`: it is what the user said.
+                FromHelper::UserSpeaking { .. }
+                | FromHelper::Heard { .. }
+                | FromHelper::Interrupted { .. } => {}
             }
         }
         self.closed.store(true, Ordering::SeqCst);
@@ -352,6 +357,31 @@ mod tests {
     }
 
     #[test]
+    fn the_new_listening_messages_are_dropped_for_now() {
+        let mut r = rig();
+        for line in [
+            r#"{"type":"user_speaking","on":true}"#,
+            r#"{"type":"heard","text":"secret words"}"#,
+            r#"{"type":"heard","text":""}"#,
+            r#"{"type":"interrupted","turn":3}"#,
+        ] {
+            writeln!(r.helper_out, "{line}").unwrap();
+        }
+        writeln!(
+            r.helper_out,
+            r#"{{"type":"ready","protocol":2,"helper_version":"2","voice":"v","listens":true}}"#
+        )
+        .unwrap();
+        // the first event out is the ready after them: nothing else came through
+        assert_eq!(
+            r.events.recv_timeout(WAIT).unwrap(),
+            LinkEvent::Ready {
+                helper_version: "2".into()
+            }
+        );
+    }
+
+    #[test]
     fn unknown_lines_are_ignored() {
         let mut r = rig();
         r.helper_out.write_all(b"not json\n").unwrap();
@@ -362,7 +392,7 @@ mod tests {
         r.helper_out.write_all(b"[1,2]\n\n").unwrap();
         writeln!(
             r.helper_out,
-            r#"{{"type":"ready","protocol":1,"helper_version":"9","voice":"v","extra":true}}"#
+            r#"{{"type":"ready","protocol":2,"helper_version":"9","voice":"v","extra":true}}"#
         )
         .unwrap();
         assert_eq!(

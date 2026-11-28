@@ -3,7 +3,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 use jarvis_core::Speaks;
-use jarvis_helper::{spawn, HelperSettings, LinkEvent, Running};
+use jarvis_helper::{spawn, HelperSettings, LinkEvent, Running, TalkOverSettings};
 
 const WAIT: Duration = Duration::from_secs(10);
 const FAKE: &str = env!("CARGO_BIN_EXE_fake-helper");
@@ -15,6 +15,18 @@ fn settings() -> HelperSettings {
         model_path: "m".into(),
         voices_path: "v".into(),
         output_device: None,
+        first_chunk_max_words: 12,
+        listen: None,
+        talk_over: TalkOverSettings {
+            enabled: false,
+            duck_on_speech: true,
+            duck_volume: 0.3,
+            duck_fade_ms: 80,
+            barge_in_after_ms: 300,
+            stop_fade_ms: 60,
+            resume_if_false_alarm: true,
+            resume_fade_ms: 250,
+        },
     }
 }
 

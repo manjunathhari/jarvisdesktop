@@ -32,7 +32,7 @@ SAMPLE_RATE = 24000  # Kokoro's native rate
 MIN_SPEED, MAX_SPEED = 0.5, 2.0  # the range Kokoro accepts
 START_TIMEOUT_SECS = 60.0
 CLOSE_TIMEOUT_SECS = 5.0
-FIRST_CHUNK_MAX_WORDS = 12  # Task 3 moves this into `hello`; 0 turns the short first piece off
+FIRST_CHUNK_MAX_WORDS = 12  # used until `hello` says otherwise; 0 turns the short first piece off
 
 
 class Reporter(FrameProcessor):
@@ -216,9 +216,12 @@ class PipecatSpeaker:
         *,
         tts_factory: Callable[[Settings], FrameProcessor] = kokoro_tts,
         sink_factory: Callable[[Settings], FrameProcessor] = local_output,
-        first_chunk_max_words: int = FIRST_CHUNK_MAX_WORDS,
+        first_chunk_max_words: int | None = None,  # None: take it from the hello settings
     ):
-        self._first_chunk_max_words = first_chunk_max_words
+        self._given_first_chunk_max_words = first_chunk_max_words
+        self._first_chunk_max_words = (
+            FIRST_CHUNK_MAX_WORDS if first_chunk_max_words is None else first_chunk_max_words
+        )
         self._turn_started: int | None = None  # the turn whose first speakable `say` was seen
         self._reporter = Reporter(on_speaking)
         self._watch = SilenceWatch()
@@ -229,6 +232,8 @@ class PipecatSpeaker:
         self._closing = False
 
     async def start(self, settings: Settings) -> None:
+        if self._given_first_chunk_max_words is None:
+            self._first_chunk_max_words = settings.first_chunk_max_words
         tts = self._tts_factory(settings)
         sink = self._sink_factory(settings)
         worker = build_pipeline(tts, sink, self._reporter, self._watch)
