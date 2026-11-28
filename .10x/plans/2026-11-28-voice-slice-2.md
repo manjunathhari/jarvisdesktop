@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-*Status: written 28 Nov 2026; Manj answered the three choices the same evening (below). Awaiting his go-ahead to start. Repo `manjunathhari/jarvisdesktop`, `main` = `16b4b16` (slice 1 merged, build 24 live-checked). Branch: `voice-slice-2`.*
+*Status: written 28 Nov 2026; Manj answered the three choices the same evening (below). He said "Task 1" at 21:09: execution started. Repo `manjunathhari/jarvisdesktop`, `main` = `16b4b16` (slice 1 merged, build 24 live-checked). Branch: `voice-slice-2`.*
 
 **Goal:** George starts speaking sooner, and once JARVIS is awake the Pipecat helper does the hearing: it hears the request, knows when Manj has finished, and when he talks over George it dips, stops and takes the new words as the next request.
 
@@ -301,7 +301,7 @@ If the frozen program cannot load CTranslate2 or PyAV on the Windows runner, sto
 
 ## Not in this slice
 
-- Echo cancellation and talk-over on speakers; never sleeping; "go to sleep" as standby; the one-word rule (all slice 3).
+- Echo cancellation (so George may still stop himself on speakers); never sleeping; "go to sleep" as standby; the one-word rule (all slice 3).
 - Cancelling an interrupted reply on the server (the server still finishes it; logged as a server follow-up).
 - The server saying why its brain is down (spending limit, key) instead of "I can't reach my brain": a server change, planned separately.
 - Speaking with built-in George during the first download; a heartbeat for a helper that is alive but stuck; a Windows Job Object; a download idle timeout (carried from the slice 1 review; taken up in slice 3 unless the live check shows a need sooner).
