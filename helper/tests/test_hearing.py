@@ -10,6 +10,7 @@ except in the one `needs_kokoro` test, which runs the real Silero VAD and Smart 
 import asyncio
 import io
 import logging
+import os
 import struct
 import sys
 import time
@@ -636,3 +637,79 @@ def test_the_hearing_stack_is_not_imported_with_the_modules():
         [sys.executable, "-c", code], capture_output=True, text=True, check=False, timeout=60
     )
     assert done.returncode == 0, done.stderr
+
+
+# --- the self-test ----------------------------------------------------------------------------
+
+
+def _selftest_listen(tmp_path, words, capsys):
+    from jarvis_voice_helper import selftest
+
+    code = selftest.run_listen(
+        "m",
+        "v",
+        str(tmp_path),
+        tts_factory=lambda _s: FakeTTS(seconds=1.0, scale=1.0),
+        stt_factory=lambda _s, gate: hearing.gated(ScriptedRecogniser)(gate=gate, words=words),
+        vad_factory=FakeVAD,
+        listen=listen_settings(whisper_path=str(tmp_path)),
+    )
+    return code, capsys.readouterr().err
+
+
+def test_selftest_listen_passes_when_the_phrase_is_heard(tmp_path, capsys):
+    words = {lv: "The lighthouse keeper climbed the STAIRS." for lv in (3000, 6000, 9000)}
+    code, err = _selftest_listen(tmp_path, words, capsys)
+    assert code == 0, err
+    assert "heard_ms=" in err and "turn_started=yes" in err and "turn_ended=yes" in err
+    assert "lighthouse" not in err.lower()
+
+
+def test_selftest_listen_fails_when_the_words_are_wrong_and_says_where(tmp_path, capsys):
+    words = {lv: "the lighthouse keeper" for lv in (3000, 6000, 9000)}
+    code, err = _selftest_listen(tmp_path, words, capsys)
+    assert code == 1
+    assert "words_ok=no" in err and "frames_fed=" in err
+    assert "lighthouse" not in err.lower()
+
+
+def test_selftest_listen_fails_when_nothing_is_heard(tmp_path, capsys):
+    code, err = _selftest_listen(tmp_path, {}, capsys)
+    assert code == 1
+    assert "turn_started=yes" in err and "heard=no" in err
+
+
+# --- real speech detection and end of turn ----------------------------------------------------
+
+
+@pytest.mark.needs_kokoro
+@pytest.mark.skipif(
+    not (os.environ.get("JARVIS_KOKORO_MODEL") and os.environ.get("JARVIS_KOKORO_VOICES")),
+    reason="JARVIS_KOKORO_MODEL/VOICES not set",
+)
+def test_real_silero_and_smart_turn_find_one_finished_turn_in_georges_voice(tmp_path, capsys):
+    """Kokoro speech at 16 kHz through the real Silero VAD and Smart Turn v3, fake recogniser."""
+    from jarvis_voice_helper import selftest
+
+    class CountingRecogniser(ScriptedRecogniser):
+        async def run_stt(self, audio):
+            self.segments.append(len(audio) // 2 * 1000 // RATE)  # segment length in ms
+            yield TranscriptionFrame("the lighthouse keeper climbed the stairs", "", "now")
+
+    made = []
+
+    def stt_factory(_s, gate):
+        made.append(hearing.gated(CountingRecogniser)(gate=gate))
+        return made[0]
+
+    code = selftest.run_listen(
+        os.environ["JARVIS_KOKORO_MODEL"],
+        os.environ["JARVIS_KOKORO_VOICES"],
+        str(tmp_path),
+        stt_factory=stt_factory,
+    )
+    err = capsys.readouterr().err
+    print(err, f"segments_ms={made[0].segments}", file=sys.__stderr__)
+    assert code == 0, err
+    assert "turn_started=yes" in err and "turn_ended=yes" in err and "turns=1" in err
+    assert len(made[0].segments) >= 1

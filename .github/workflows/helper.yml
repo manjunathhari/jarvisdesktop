@@ -94,6 +94,46 @@ jobs:
           JARVIS_KOKORO_MODEL="$RUNNER_TEMP/kokoro/kokoro-v1.0.onnx" \
           JARVIS_KOKORO_VOICES="$RUNNER_TEMP/kokoro/voices-v1.0.bin" \
             uv run pytest -q -m needs_kokoro
+      - name: Cache Whisper model files
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/whisper
+          key: faster-whisper-base.en-v1
+      - name: Download Whisper model files
+        shell: bash
+        env:
+          WHISPER_BASE: https://huggingface.co/Systran/faster-whisper-base.en/resolve/main
+        run: |
+          mkdir -p "$RUNNER_TEMP/whisper"
+          for f in config.json model.bin tokenizer.json vocabulary.txt; do
+            if [ ! -s "$RUNNER_TEMP/whisper/$f" ]; then
+              curl -L --fail -o "$RUNNER_TEMP/whisper/$f" "$WHISPER_BASE/$f"
+            fi
+          done
+          ls -l "$RUNNER_TEMP/whisper"
+      - name: Record the Whisper files' SHA-256
+        # No pins yet (Task 8 pins them from these values). Bare names: see the Kokoro check.
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/whisper"
+          sums=$(sha256sum config.json model.bin tokenizer.json vocabulary.txt)
+          echo "$sums"
+          {
+            echo "### faster-whisper-base.en (SHA-256)"
+            echo ""
+            echo '```'
+            echo "$sums"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Self-test listening from source
+        # Kokoro speaks a phrase; it is fed at 16 kHz through Silero, Whisper and Smart Turn.
+        # Prints stage names and numbers only (never the heard text); 120 s at most.
+        shell: bash
+        run: |
+          timeout 120 uv run python -m jarvis_voice_helper --selftest-listen \
+            --model "$RUNNER_TEMP/kokoro/kokoro-v1.0.onnx" \
+            --voices "$RUNNER_TEMP/kokoro/voices-v1.0.bin" \
+            --whisper "$RUNNER_TEMP/whisper"
       - name: Self-test the frozen program
         # Fails the job unless the frozen exe speaks and its sound library is bundled.
         shell: bash

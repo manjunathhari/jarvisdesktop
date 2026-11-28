@@ -334,8 +334,14 @@ def main(argv: list[str] | None = None) -> int:
     os.environ.pop("PIPECAT_SMART_TURN_LOG_DATA", None)
     parser = argparse.ArgumentParser(prog="jarvis_voice_helper")
     parser.add_argument("--selftest", metavar="PATH", help="speak a test phrase into a WAV file")
+    parser.add_argument(
+        "--selftest-listen",
+        action="store_true",
+        help="hear a synthesised test phrase through the listening pipeline (no sound device)",
+    )
     parser.add_argument("--model")
     parser.add_argument("--voices")
+    parser.add_argument("--whisper", help="with --selftest-listen: the Whisper model folder")
     parser.add_argument(
         "--output",
         choices=["device", "null"],
@@ -355,6 +361,14 @@ def main(argv: list[str] | None = None) -> int:
         help="with --selftest: also fail if the sound library (pyaudio) cannot be imported",
     )
     args = parser.parse_args(argv)
+
+    if args.selftest_listen:
+        if not (args.model and args.voices and args.whisper):
+            parser.error("--selftest-listen needs --model, --voices and --whisper")
+        configure_logging()
+        from jarvis_voice_helper import selftest
+
+        return selftest.run_listen(args.model, args.voices, args.whisper)
 
     if args.selftest:
         if not (args.model and args.voices):
