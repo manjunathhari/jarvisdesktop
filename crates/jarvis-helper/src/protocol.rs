@@ -27,8 +27,8 @@ pub struct HelperSettings {
 pub struct ListenSettings {
     pub enabled: bool,
     pub whisper_path: String,
-    /// Serialised as `null` when absent (the default microphone).
-    pub input_device: Option<String>,
+    /// A device index like `output_device`; serialised as `null` when absent (the default).
+    pub input_device: Option<i32>,
     pub vad_threshold: f32,
     pub vad_min_speech_ms: u32,
     pub vad_pre_roll_ms: u32,
@@ -71,7 +71,7 @@ pub enum ToHelper {
 }
 
 /// Helper to app. Unknown fields are ignored; an unknown `type` fails to parse and is dropped.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FromHelper {
     Ready {
@@ -99,6 +99,37 @@ pub enum FromHelper {
         code: String,
         message: String,
     },
+}
+
+// By hand, not derived: a derived `Debug` would print what the user said if anyone logged a
+// `FromHelper`. `Heard` shows only its length; the others print as the derive would.
+impl std::fmt::Debug for FromHelper {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ready {
+                helper_version,
+                listens,
+            } => f
+                .debug_struct("Ready")
+                .field("helper_version", helper_version)
+                .field("listens", listens)
+                .finish(),
+            Self::Speaking { on } => f.debug_struct("Speaking").field("on", on).finish(),
+            Self::UserSpeaking { on } => f.debug_struct("UserSpeaking").field("on", on).finish(),
+            Self::Heard { text } => f
+                .debug_struct("Heard")
+                .field("chars", &text.chars().count())
+                .finish(),
+            Self::Interrupted { turn } => {
+                f.debug_struct("Interrupted").field("turn", turn).finish()
+            }
+            Self::Error { code, message } => f
+                .debug_struct("Error")
+                .field("code", code)
+                .field("message", message)
+                .finish(),
+        }
+    }
 }
 
 impl FromHelper {
@@ -194,6 +225,50 @@ mod tests {
             Some(FromHelper::Interrupted { turn: 7 })
         );
         assert_eq!(p(json!({"type":"heard","text":""})), None);
+    }
+
+    #[test]
+    fn the_debug_form_of_heard_hides_the_text() {
+        let text = "open the pod bay doors";
+        let shown = format!("{:?}", FromHelper::Heard { text: text.into() });
+        assert!(!shown.contains("pod bay"), "{shown}");
+        assert!(shown.contains("chars: 22"), "{shown}");
+        let pretty = format!("{:#?}", FromHelper::Heard { text: text.into() });
+        assert!(!pretty.contains("pod bay"), "{pretty}");
+    }
+
+    #[test]
+    fn the_debug_form_of_the_other_variants_is_unchanged() {
+        let ready = FromHelper::Ready {
+            helper_version: "2".into(),
+            listens: true,
+        };
+        assert_eq!(
+            format!("{ready:?}"),
+            r#"Ready { helper_version: "2", listens: true }"#
+        );
+        assert_eq!(
+            format!("{:?}", FromHelper::Speaking { on: true }),
+            "Speaking { on: true }"
+        );
+        assert_eq!(
+            format!("{:?}", FromHelper::UserSpeaking { on: false }),
+            "UserSpeaking { on: false }"
+        );
+        assert_eq!(
+            format!("{:?}", FromHelper::Interrupted { turn: 7 }),
+            "Interrupted { turn: 7 }"
+        );
+        assert_eq!(
+            format!(
+                "{:?}",
+                FromHelper::Error {
+                    code: "c".into(),
+                    message: "m".into()
+                }
+            ),
+            r#"Error { code: "c", message: "m" }"#
+        );
     }
 
     fn full_settings() -> HelperSettings {

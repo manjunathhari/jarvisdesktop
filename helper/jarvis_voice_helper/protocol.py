@@ -30,7 +30,7 @@ class ListenSettings:
 
     enabled: bool = False
     whisper_path: str | None = None
-    input_device: str | None = None
+    input_device: int | None = None
     vad_threshold: float = 0.5
     vad_min_speech_ms: int = 250
     vad_pre_roll_ms: int = 300
@@ -238,8 +238,8 @@ def _parse_listen(raw: dict) -> ListenSettings:
     elif whisper is not None:
         whisper = _str(whisper)
     device = block.get("input_device")
-    if device is not None:
-        device = _str(device)
+    if device is not None and not _is_int(device):
+        raise TypeError("input_device must be a device index or null")
     return ListenSettings(
         enabled=enabled,
         whisper_path=whisper,
