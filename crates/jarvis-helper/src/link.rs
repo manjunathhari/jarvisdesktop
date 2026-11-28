@@ -168,9 +168,18 @@ impl HelperVoice {
     }
 }
 
+/// True when the text has at least one letter or digit in any script. Text without one (a dash,
+/// an ellipsis, a bullet, an emoji, a zero-width space) has nothing to say: the voice makes no
+/// sound of it and its queue waits a few seconds for sound that never comes. `char::is_alphanumeric`
+/// here and Python's `str.isalnum` in helper/jarvis_voice_helper/text.py (`speakable`) agree on
+/// this; keep the two in step.
+pub fn speakable(text: &str) -> bool {
+    text.chars().any(char::is_alphanumeric)
+}
+
 impl Speaks for HelperVoice {
     fn speak(&self, text: &str) {
-        if text.trim().is_empty() || self.link.is_closed() {
+        if !speakable(text) || self.link.is_closed() {
             return;
         }
         self.link.send(&ToHelper::Say {
@@ -390,6 +399,28 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn speakable_matches_the_helper_rule() {
+        for text in ["", "  ", "—", "…", "**", "•", "🙂", "\u{200b}", "\u{301}"] {
+            assert!(!speakable(text), "{text:?} has nothing to say");
+        }
+        for text in ["Hello.", "1.", "ok", "नमस्ते", "3.5 cm", "— a —"] {
+            assert!(speakable(text), "{text:?} can be spoken");
+        }
+    }
+
+    #[test]
+    fn text_with_nothing_to_say_is_never_sent() {
+        let r = rig();
+        r.voice.speak("—");
+        r.voice.speak("🙂");
+        r.voice.speak("Hello.");
+        wait_for_lines(&r.sink, 1);
+        let v = lines(&r.sink);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0]["text"], "Hello.");
     }
 
     #[test]

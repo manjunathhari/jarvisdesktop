@@ -480,3 +480,61 @@ async def test_null_output_reports_speaking_like_a_real_output_and_takes_real_ti
     await speaker.close()
     assert [e[:2] for e in events] == [(True, 1), (False, 1)]
     assert events[1][2] - events[0][2] >= 0.5
+
+
+async def test_text_with_nothing_to_say_is_dropped_before_the_voice():
+    events = []
+    speaker, sink = await start_speaker(events)
+    await speaker.say(1, "—")
+    await speaker.say(1, "🙂")
+    await speaker.say(1, "Real words.")
+    await wait_for(lambda: (False, 1) in events)
+    await speaker.close()
+    assert sink.levels() == [LEVELS[0]]  # only the sentence with words was synthesized
+    assert events == [(True, 1), (False, 1)]
+
+
+async def test_a_silent_piece_is_logged_as_counts_only():
+    secret = "Quokka7 ~!"
+    records = []
+    sink_id = logger.add(lambda m: records.append(m), level="DEBUG")
+    try:
+        sink = CollectingSink()
+        speaker = PipecatSpeaker(
+            lambda *_: None,
+            tts_factory=lambda _s: FakeTTS(silent_word="Quokka7"),
+            sink_factory=lambda _s: sink,
+        )
+        await speaker.start(SETTINGS)
+        await speaker.say(1, secret)  # speakable by the rule, but the voice makes no sound of it
+        await speaker.say(1, "Then speech.")
+        await wait_for(lambda: sink.chunks)
+        await speaker.close()
+    finally:
+        logger.remove(sink_id)
+    ours = [
+        m.record["message"]
+        for m in records
+        if m.record["name"].startswith("jarvis_voice_helper") and m.record["level"].no >= 20
+    ]
+    assert ours == ["unspoken piece: chars=10 letters=6 digits=1 other=3"]
+    assert not any("Quokka7" in line for line in ours)
+
+
+async def test_stop_forgets_pieces_that_never_started():
+    records = []
+    sink_id = logger.add(lambda m: records.append(m), level="INFO")
+    try:
+        events = []
+        speaker, _ = await start_speaker(events)
+        await speaker.say(1, "One.")
+        await speaker.say(1, "Two.")
+        await wait_for(lambda: (True, 1) in events)
+        await speaker.stop()
+        await wait_for(lambda: (False, 1) in events)
+        await speaker.say(2, "Three.")
+        await wait_for(lambda: (False, 2) in events)
+        await speaker.close()
+    finally:
+        logger.remove(sink_id)
+    assert not any(m.record["message"].startswith("unspoken piece") for m in records)

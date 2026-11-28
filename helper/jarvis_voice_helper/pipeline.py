@@ -2,16 +2,21 @@
 
 import asyncio
 import sys
+from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from loguru import logger
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
     Frame,
     InterruptionFrame,
+    TTSAudioRawFrame,
     TTSSpeakFrame,
+    TTSStartedFrame,
+    TTSStoppedFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
@@ -19,6 +24,7 @@ from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.workers.runner import WorkerRunner
 
 from jarvis_voice_helper.protocol import ModelMissing, NoOutputDevice, Settings
+from jarvis_voice_helper.text import speakable
 
 OnSpeaking = Callable[[bool, int], None]
 
@@ -46,13 +52,62 @@ class Reporter(FrameProcessor):
         await self.push_frame(frame, direction)
 
 
+def _counts(text: str) -> str:
+    """How a piece of text is made up, as numbers only."""
+    letters = sum(ch.isalpha() for ch in text)
+    digits = sum(ch.isdigit() for ch in text)
+    return (
+        f"chars={len(text)} letters={letters} digits={digits} other={len(text) - letters - digits}"
+    )
+
+
+class SilenceWatch(FrameProcessor):
+    """Sits after the TTS service and notices a context that ends with no audio.
+
+    Pipecat reports such a context itself, but its message quotes the spoken text, so that message
+    is withheld (main.py). This watches the frames instead: each `say` is one context, contexts
+    finish in the order they were sent, and the counts logged come from the text we sent.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._sent: deque[str] = deque()  # counts of each piece sent, oldest first
+        self._started: dict[str, tuple[str, bool]] = {}  # context id -> (counts, got audio)
+
+    def sent(self, text: str) -> None:
+        self._sent.append(_counts(text))
+
+    def forget(self) -> None:
+        """An interruption drops every piece that has not finished."""
+        self._sent.clear()
+        self._started.clear()
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if direction == FrameDirection.DOWNSTREAM:
+            context = getattr(frame, "context_id", None)
+            if isinstance(frame, TTSStartedFrame) and context:
+                counts = self._sent.popleft() if self._sent else _counts("")
+                self._started[context] = (counts, False)
+            elif isinstance(frame, TTSAudioRawFrame) and context in self._started:
+                self._started[context] = (self._started[context][0], True)
+            elif isinstance(frame, TTSStoppedFrame) and context in self._started:
+                counts, got_audio = self._started.pop(context)
+                if not got_audio:
+                    logger.warning(f"unspoken piece: {counts}")
+        await self.push_frame(frame, direction)
+
+
 def build_pipeline(
-    tts: FrameProcessor, sink: FrameProcessor, reporter: Reporter | None = None
+    tts: FrameProcessor,
+    sink: FrameProcessor,
+    reporter: Reporter | None = None,
+    watch: SilenceWatch | None = None,
 ) -> PipelineWorker:
-    """Build the speaking pipeline: reporter, then the TTS service, then the output."""
+    """Build the speaking pipeline: reporter, the TTS service, the silence watch, the output."""
     reporter = reporter or Reporter(lambda _on, _turn: None)
     worker = PipelineWorker(
-        Pipeline([reporter, tts, sink]),
+        Pipeline([reporter, tts, watch or SilenceWatch(), sink]),
         params=PipelineParams(audio_out_sample_rate=SAMPLE_RATE),
         enable_rtvi=False,
         enable_turn_tracking=False,
@@ -158,6 +213,7 @@ class PipecatSpeaker:
         sink_factory: Callable[[Settings], FrameProcessor] = local_output,
     ):
         self._reporter = Reporter(on_speaking)
+        self._watch = SilenceWatch()
         self._tts_factory = tts_factory
         self._sink_factory = sink_factory
         self._worker: PipelineWorker | None = None
@@ -167,7 +223,7 @@ class PipecatSpeaker:
     async def start(self, settings: Settings) -> None:
         tts = self._tts_factory(settings)
         sink = self._sink_factory(settings)
-        worker = build_pipeline(tts, sink, self._reporter)
+        worker = build_pipeline(tts, sink, self._reporter, self._watch)
         started = asyncio.Event()
 
         @worker.event_handler("on_pipeline_started")
@@ -204,13 +260,15 @@ class PipecatSpeaker:
         return type(exc).__name__ if exc else "PipelineEnded"
 
     async def say(self, turn: int, text: str) -> None:
-        if self._worker is None:
-            return
+        if self._worker is None or not speakable(text):
+            return  # nothing to say: the voice would make no sound and its queue would wait
         self._reporter.turn = turn
+        self._watch.sent(text)
         await self._worker.queue_frame(TTSSpeakFrame(text))
 
     async def stop(self) -> None:
         if self._worker is not None:
+            self._watch.forget()
             await self._worker.queue_frame(InterruptionFrame())
 
     async def close(self) -> None:

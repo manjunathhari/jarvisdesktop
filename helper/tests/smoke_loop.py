@@ -3,7 +3,9 @@
     python tests/smoke_loop.py --exe <program and args...> --model M --voices V
 
 Starts the program with `--output null`, sends hello and one say, and requires ready, speaking on,
-speaking off, a clean exit 0 on shutdown, and protocol lines only on stdout. Any timeout or wrong
+speaking off; then a turn whose first say is a lone bullet (the real voice makes no sound of it)
+and whose second is a short sentence, which must reach speaking on within 2 s; then a clean exit 0
+on shutdown, and protocol lines only on stdout. Any timeout or wrong
 line kills the child, prints its stderr and stdout and exits 1.
 """
 
@@ -17,7 +19,9 @@ import threading
 import time
 
 PHRASE = "Good evening, Manj. All systems are ready."
+SHORT = "All good."  # quick to synthesize, so the 2 s budget below measures a delay, not the voice
 READY_SECS, SPEAK_SECS, EXIT_SECS = 180, 120, 30
+AFTER_SKIPPED_SECS = 2  # a skipped piece must not delay the sentence behind it
 
 
 def main() -> int:
@@ -112,6 +116,12 @@ def main() -> int:
     for wanted in ({"type": "speaking", "on": True}, {"type": "speaking", "on": False}):
         if problem := expect(wanted, SPEAK_SECS):
             return fail(problem)
+    send({"type": "say", "turn": 2, "text": "\u2022"})
+    send({"type": "say", "turn": 2, "text": SHORT})
+    if problem := expect({"type": "speaking", "on": True, "turn": 2}, AFTER_SKIPPED_SECS):
+        return fail(f"after a piece with nothing to say: {problem}")
+    if problem := expect({"type": "speaking", "on": False, "turn": 2}, SPEAK_SECS):
+        return fail(problem)
     send({"type": "shutdown"})
     try:
         code = child.wait(timeout=EXIT_SECS)
@@ -130,7 +140,10 @@ def main() -> int:
             json.loads(raw)
         except ValueError:
             return fail(f"stdout line is not protocol JSON: {raw!r}")
-    print("SMOKE OK: ready, speaking on, speaking off, exit 0, stdout is protocol lines only")
+    print(
+        "SMOKE OK: ready, speaking on, speaking off, no wait after a skipped piece, exit 0, "
+        "stdout is protocol lines only"
+    )
     return 0
 
 

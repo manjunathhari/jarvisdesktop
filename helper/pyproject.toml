@@ -43,3 +43,4 @@ faulthandler_timeout = 120
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 pythonpath = ["."]
+markers = ["needs_kokoro: needs the real Kokoro files (JARVIS_KOKORO_MODEL, JARVIS_KOKORO_VOICES)"]
