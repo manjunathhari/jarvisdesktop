@@ -4,7 +4,7 @@ version = "1.0.0"
 description = "JARVIS voice helper: speaks text for the desktop app over JSON lines on stdin/stdout"
 requires-python = ">=3.12"
 dependencies = [
-    "pipecat-ai[kokoro]==1.17.0",
+    "pipecat-ai[kokoro,whisper]==1.17.0",
 ]
 
 [project.optional-dependencies]
