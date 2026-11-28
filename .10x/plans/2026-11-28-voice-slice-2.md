@@ -97,14 +97,14 @@ If Step 1 shows the silent pieces are something else (not symbol-only), record t
 - Produces: `text.split_first_chunk(text: str, max_words: int) -> tuple[str, str]`: returns `(first, rest)`; `rest` may be empty.
 - Consumes: `Settings.first_chunk_max_words: int` (0 = off), added to `hello.settings` in Task 3; until then `PipecatSpeaker` takes it as a constructor argument defaulting to 12.
 
-Rule: only the first `say` of a turn is split. If the text's first sentence has more than `max_words` words, cut after the last clause mark (`,` `;` `:` `—` `–`) that ends one of the first `max_words` words and leaves a first part of at least 3 words; the mark stays with the first part. No mark meets both conditions: no split. A comma or full stop inside a number (`3.5`, `1,200`) is not a mark, and a full stop after a one- or two-letter abbreviation (`Dr.`, `Mr.`, `St.`, `e.g.`) does not end the sentence. The two parts are spoken as consecutive pieces of the same turn.
+Rule: only the first `say` of a turn is split. If the text's first sentence has more than `max_words` words, cut after the last clause mark (`,` `;` `:` `—` `–`) that ends one of the first `max_words` words, leaves a first part of at least 3 words, and leaves a rest (of that sentence) of at least 2 words and at most 4 times the words of the first part, so that playing the first part covers making the rest (ruling R6, added in review); the mark stays with the first part. No mark meets all the conditions: no split. A comma or full stop inside a number (`3.5`, `1,200`) is not a mark, and a full stop after a one- or two-letter abbreviation (`Dr.`, `Mr.`, `St.`, `e.g.`) does not end the sentence. The two parts are spoken as consecutive pieces of the same turn.
 
 - [ ] **Step 1: Failing tests** `test_text.py`, all with `max_words = 12`:
   - `"Right, the lighthouse keeper called Odo climbed the stairs every evening to light the lamp."` → `(text, "")`: the only mark would leave a first part of one word.
   - `"The old keeper, a patient man called Odo, climbed the long stairs every evening to light the lamp."` → `("The old keeper, a patient man called Odo,", "climbed the long stairs every evening to light the lamp.")`: the last mark within 12 words.
   - `"Dr. Rao, who built the clock over many long winters in the hills, wound it by hand each morning."` → `(text, "")`: `Dr.` does not end the sentence, `"Dr. Rao,"` has two words, and the next mark ends word 13.
   - `"It weighs 1,200 grams, which is more than anyone expected of a clock this small and old."` → `("It weighs 1,200 grams,", "which is more than anyone expected of a clock this small and old.")`: the comma in `1,200` is not a mark.
-  - A sentence of 8 words → `(text, "")`. Any text with `max_words = 0` → `(text, "")`. Two short sentences → `(text, "")` (Pipecat already speaks sentence by sentence).
+  - A sentence of 8 words → `(text, "")`. Any text with `max_words = 0` → `(text, "")`. Two short sentences → `(text, "")` (the app already sends one sentence per `say`; Pipecat itself does not cut a piece into sentences).
 - [ ] **Step 2:** Run, see them fail. **Step 3:** Implement. **Step 4:** `test_pipeline.py::test_first_say_of_a_turn_is_split_and_later_ones_are_not` with a fake TTS that records the pieces it is given.
 - [ ] **Step 5:** In the CI smoke test, print `first_sound_ms` for one long first sentence with the split on and off (numbers only). Commit `feat(helper): speak a short first chunk so George starts sooner`.
 
@@ -288,7 +288,7 @@ If the frozen program cannot load CTranslate2 or PyAV on the Windows runner, sto
 - [ ] **Step 6: Live check on Manj's PC**, fictional phrases only. Default settings unless an item says otherwise:
   1. First start downloads the new helper and the speech model, then the status line goes away.
   2. "Hey Jarvis", then a request straight away: the first word is not lost, 10 times out of 10.
-  3. Ten ordinary requests: `speak_to_sound_ms` in the log is typically under 1 s and never above 2.5 s; no "unspoken piece" line. Each request is heard correctly (count the mishearings: this is the check on `base.en`).
+  3. Ten ordinary requests: `speak_to_sound_ms` in the log is typically under 1 s and never above 2.5 s; no "unspoken piece" line (one may appear, falsely, for a piece of about 30 words or more that takes over 3 s to make; it is still spoken). Each request is heard correctly (count the mishearings: this is the check on `base.en`).
   4. A long pause in the middle of a request ("Tell me about ... the lighthouse"): he waits for the end.
   5. A spoken "yes" to an approval and a spoken "stop" both work.
   6. On headphones, ten talk-overs: he has stopped within about half a second each time, and the interrupting words come through as the next request in at least 9.
