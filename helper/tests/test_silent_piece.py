@@ -115,3 +115,33 @@ async def test_three_silent_pieces_in_a_row_do_not_stop_the_voice_for_good():
         await probe.speaker.say(4, "Hello.")
         waited = await probe.first_sound(begin, 3.0)
     assert waited is not None
+
+
+LONG_FIRST_SENTENCE = (
+    "The old lighthouse keeper, a patient and careful man called Odo, climbed the long winding "
+    "stairs every single evening to light the great lamp before the ships came in from the sea."
+)
+
+
+async def test_a_short_first_piece_gives_the_first_sound_sooner():
+    async def first_sound_ms(max_words: int) -> float:
+        probe = Probe()
+        probe.speaker = PipecatSpeaker(
+            probe._on_speaking, sink_factory=null_output, first_chunk_max_words=max_words
+        )
+        async with probe:
+            await probe.speaker.say(1, "Warm up.")  # the first call loads the model; not measured
+            await probe.first_sound(time.monotonic(), 20.0)
+            await asyncio.sleep(1.5)  # let it finish
+            probe.on_times.clear()
+            begin = time.monotonic()
+            await probe.speaker.say(2, LONG_FIRST_SENTENCE)
+            waited = await probe.first_sound(begin, 20.0)
+        assert waited is not None
+        return waited * 1000
+
+    # Best of three each, to keep a busy runner from deciding it.
+    on = min([await first_sound_ms(12) for _ in range(3)])
+    off = min([await first_sound_ms(0) for _ in range(3)])
+    print(f"first_sound_ms split_on={on:.0f} split_off={off:.0f}")
+    assert on <= off * 1.1  # the split is not slower (10% for timing noise)

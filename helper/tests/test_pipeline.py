@@ -538,3 +538,159 @@ async def test_stop_forgets_pieces_that_never_started():
     finally:
         logger.remove(sink_id)
     assert not any(m.record["message"].startswith("unspoken piece") for m in records)
+
+
+LONG_FIRST = (
+    "The old keeper, a patient man called Odo, climbed the long stairs every evening to light."
+)
+LONG_FIRST_PARTS = [
+    "The old keeper, a patient man called Odo,",
+    "climbed the long stairs every evening to light.",
+]
+
+
+class RecordingTTS(FakeTTS):
+    """A FakeTTS that records each piece it is handed (one `run_tts` call per piece)."""
+
+    def __init__(self, hold_after_first=0.0, **kwargs):
+        super().__init__(**kwargs)
+        self.pieces = []
+        self.hold_after_first = hold_after_first
+
+    async def run_tts(self, text, context_id):
+        self.pieces.append(text)
+        if len(self.pieces) > 1:
+            await asyncio.sleep(self.hold_after_first)  # a slow second piece
+        async for frame in super().run_tts(text, context_id):
+            yield frame
+
+
+async def start_recording_speaker(events, **kwargs):
+    tts = RecordingTTS(seconds=0.2, **{k: v for k, v in kwargs.items() if k == "hold_after_first"})
+    sink = CollectingSink()
+    speaker = PipecatSpeaker(
+        lambda on, turn: events.append((on, turn)),
+        tts_factory=lambda _settings: tts,
+        sink_factory=lambda _settings: sink,
+        **{k: v for k, v in kwargs.items() if k != "hold_after_first"},
+    )
+    await speaker.start(SETTINGS)
+    return speaker, tts, sink
+
+
+async def test_first_say_of_a_turn_is_split_and_later_ones_are_not():
+    events = []
+    speaker, tts, _ = await start_recording_speaker(events)
+    await speaker.say(1, LONG_FIRST)
+    await speaker.say(1, LONG_FIRST)  # the second say of the turn is spoken whole
+    await speaker.say(2, LONG_FIRST)  # the first of a new turn is split again
+    await wait_for(lambda: (False, 2) in events)
+    await speaker.close()
+    assert tts.pieces == [*LONG_FIRST_PARTS, LONG_FIRST, *LONG_FIRST_PARTS]
+
+
+async def test_first_say_after_a_stop_is_split_even_with_the_same_turn_number():
+    events = []
+    speaker, tts, _ = await start_recording_speaker(events)
+    await speaker.say(1, LONG_FIRST)
+    await wait_for(lambda: (True, 1) in events)
+    await speaker.stop()
+    await wait_for(lambda: (False, 1) in events)
+    tts.pieces.clear()
+    await speaker.say(1, LONG_FIRST)
+    await wait_for(lambda: len(tts.pieces) == 2)
+    await speaker.close()
+    assert tts.pieces == LONG_FIRST_PARTS
+
+
+async def test_a_dropped_first_say_leaves_the_next_speakable_one_as_the_first():
+    events = []
+    speaker, tts, _ = await start_recording_speaker(events)
+    await speaker.say(1, "—")
+    await speaker.say(1, LONG_FIRST)
+    await speaker.say(1, LONG_FIRST)
+    await wait_for(lambda: (False, 1) in events)
+    await speaker.close()
+    assert tts.pieces == [*LONG_FIRST_PARTS, LONG_FIRST]
+
+
+async def test_a_short_first_say_is_one_piece_and_the_limit_zero_turns_the_split_off():
+    events = []
+    speaker, tts, _ = await start_recording_speaker(events)
+    await speaker.say(1, "A short one.")
+    await wait_for(lambda: (False, 1) in events)
+    await speaker.close()
+    assert tts.pieces == ["A short one."]
+
+    events = []
+    speaker, tts, _ = await start_recording_speaker(events, first_chunk_max_words=0)
+    await speaker.say(1, LONG_FIRST)
+    await wait_for(lambda: (False, 1) in events)
+    await speaker.close()
+    assert tts.pieces == [LONG_FIRST]
+
+
+async def test_the_first_piece_plays_without_waiting_for_the_second():
+    events = []
+    speaker, _, sink = await start_recording_speaker(events, hold_after_first=1.5)
+    begin = time.monotonic()
+    await speaker.say(1, LONG_FIRST)
+    await wait_for(lambda: sink.chunks)
+    first_sound = sink.chunks[0][0] - begin
+    await wait_for(lambda: (False, 1) in events)
+    await speaker.close()
+    assert first_sound < 1.0  # the second piece is held 1.5 s; the first did not wait for it
+    assert [e[:2] for e in events] == [(True, 1), (False, 1)]
+
+
+async def test_two_pieces_from_one_say_are_two_entries_in_the_silence_watch():
+    events = []
+    speaker, _, _ = await start_recording_speaker(events)
+    await speaker.say(1, LONG_FIRST)
+    assert len(speaker._watch._sent) == 2
+    await wait_for(lambda: (False, 1) in events)
+    await speaker.close()
+    assert not speaker._watch._sent  # both were matched to a started context
+
+
+async def test_a_silent_second_piece_is_logged_as_counts_only():
+    records = []
+    sink_id = logger.add(lambda m: records.append(m), level="INFO")
+    try:
+        sink = CollectingSink()
+        speaker = PipecatSpeaker(
+            lambda *_: None,
+            tts_factory=lambda _s: FakeTTS(silent_word="stairs"),
+            sink_factory=lambda _s: sink,
+        )
+        await speaker.start(SETTINGS)
+        await speaker.say(1, LONG_FIRST)  # piece 2 has the silent word, piece 1 has audio
+        await speaker.say(1, "Then speech.")
+        await wait_for(lambda: len(sink.chunks) >= 2)
+        await asyncio.sleep(0.5)
+        await speaker.close()
+    finally:
+        logger.remove(sink_id)
+    ours = [
+        m.record["message"]
+        for m in records
+        if m.record["name"].startswith("jarvis_voice_helper") and m.record["level"].no >= 20
+    ]
+    assert ours == ["unspoken piece: chars=47 letters=39 digits=0 other=8"]
+
+
+async def test_stop_drops_a_second_piece_that_has_not_started():
+    records = []
+    sink_id = logger.add(lambda m: records.append(m), level="INFO")
+    try:
+        events = []
+        speaker, _, _ = await start_recording_speaker(events)
+        await speaker.say(1, LONG_FIRST)
+        await speaker.stop()  # before either piece can have started
+        assert not speaker._watch._sent
+        await speaker.say(2, "Three.")
+        await wait_for(lambda: (False, 2) in events)
+        await speaker.close()
+    finally:
+        logger.remove(sink_id)
+    assert not any(m.record["message"].startswith("unspoken piece") for m in records)

@@ -24,7 +24,7 @@ from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.workers.runner import WorkerRunner
 
 from jarvis_voice_helper.protocol import ModelMissing, NoOutputDevice, Settings
-from jarvis_voice_helper.text import speakable
+from jarvis_voice_helper.text import speakable, split_first_chunk
 
 OnSpeaking = Callable[[bool, int], None]
 
@@ -32,6 +32,7 @@ SAMPLE_RATE = 24000  # Kokoro's native rate
 MIN_SPEED, MAX_SPEED = 0.5, 2.0  # the range Kokoro accepts
 START_TIMEOUT_SECS = 60.0
 CLOSE_TIMEOUT_SECS = 5.0
+FIRST_CHUNK_MAX_WORDS = 12  # Task 3 moves this into `hello`; 0 turns the short first piece off
 
 
 class Reporter(FrameProcessor):
@@ -215,7 +216,10 @@ class PipecatSpeaker:
         *,
         tts_factory: Callable[[Settings], FrameProcessor] = kokoro_tts,
         sink_factory: Callable[[Settings], FrameProcessor] = local_output,
+        first_chunk_max_words: int = FIRST_CHUNK_MAX_WORDS,
     ):
+        self._first_chunk_max_words = first_chunk_max_words
+        self._turn_started: int | None = None  # the turn whose first speakable `say` was seen
         self._reporter = Reporter(on_speaking)
         self._watch = SilenceWatch()
         self._tts_factory = tts_factory
@@ -267,10 +271,21 @@ class PipecatSpeaker:
         if self._worker is None or not speakable(text):
             return  # nothing to say: the voice would make no sound and its queue would wait
         self._reporter.turn = turn
-        self._watch.sent(text)
-        await self._worker.queue_frame(TTSSpeakFrame(text))
+        pieces = [text]
+        if turn != self._turn_started:  # the first speakable say of this turn
+            self._turn_started = turn
+            first, rest = split_first_chunk(text, self._first_chunk_max_words)
+            if rest and speakable(first) and speakable(rest):
+                pieces = [first, rest]
+        # Each piece is its own frame, so its own context: Pipecat 1.17.0 hands a TTSSpeakFrame's
+        # text to the voice whole (it does not split it into sentences), so the short first piece
+        # is made and played without waiting for the rest.
+        for piece in pieces:
+            self._watch.sent(piece)
+            await self._worker.queue_frame(TTSSpeakFrame(piece))
 
     async def stop(self) -> None:
+        self._turn_started = None  # the next say is the first of its turn again
         if self._worker is not None:
             self._watch.forget()
             await self._worker.queue_frame(InterruptionFrame())
