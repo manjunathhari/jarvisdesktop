@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import contextlib
+import logging
 import os
 import sys
 import threading
@@ -237,6 +238,9 @@ def configure_logging(stream=None) -> None:
     logger.add(
         stream if stream is not None else sys.stderr, level="INFO", filter=_keep, format=_format
     )
+    # kokoro_onnx has its own stdlib logger (level from LOG_LEVEL, its own stderr handler) that
+    # logs phonemes at DEBUG, outside the filter above.
+    logging.getLogger("kokoro_onnx").setLevel(logging.WARNING)
 
 
 def _real_speaker_factory(output: str = "device") -> SpeakerFactory:
@@ -250,6 +254,10 @@ def _real_speaker_factory(output: str = "device") -> SpeakerFactory:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Before anything imports kokoro_onnx: it reads LOG_LEVEL at import, and at DEBUG it logs the
+    # phonemes of every sentence (what is said) to stderr. The app clears it too; the helper
+    # does not rely on that.
+    os.environ.pop("LOG_LEVEL", None)
     parser = argparse.ArgumentParser(prog="jarvis_voice_helper")
     parser.add_argument("--selftest", metavar="PATH", help="speak a test phrase into a WAV file")
     parser.add_argument("--model")

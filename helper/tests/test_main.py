@@ -1,5 +1,9 @@
 import asyncio
+import io
 import json
+import os
+import subprocess
+import sys
 
 import pytest
 
@@ -215,3 +219,47 @@ async def test_shutdown_and_end_of_file_still_return_0_without_an_error_line():
         code, out, sp = await drive([HELLO, *tail])
         assert code == 0 and [m["type"] for m in out] == ["ready"]
         assert sp.events == ["start", "close"]
+
+
+def test_configure_logging_silences_the_kokoro_library_below_warning():
+    import logging
+
+    from jarvis_voice_helper.main import configure_logging
+
+    library = logging.getLogger("kokoro_onnx")
+    library.setLevel(logging.DEBUG)  # as LOG_LEVEL=DEBUG would have left it at import
+    configure_logging(io.StringIO())
+    assert library.getEffectiveLevel() >= logging.WARNING
+    assert logging.getLogger("kokoro_onnx.child").getEffectiveLevel() >= logging.WARNING
+
+
+@pytest.mark.needs_kokoro
+@pytest.mark.skipif(
+    not (os.environ.get("JARVIS_KOKORO_MODEL") and os.environ.get("JARVIS_KOKORO_VOICES")),
+    reason="JARVIS_KOKORO_MODEL/VOICES not set",
+)
+def test_log_level_in_the_environment_cannot_make_kokoro_log_phonemes(tmp_path):
+    """kokoro_onnx logs `Phonemes: ...` for every sentence when LOG_LEVEL=DEBUG; that is speech."""
+    done = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "jarvis_voice_helper",
+            "--selftest",
+            str(tmp_path / "out.wav"),
+            "--model",
+            os.environ["JARVIS_KOKORO_MODEL"],
+            "--voices",
+            os.environ["JARVIS_KOKORO_VOICES"],
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+        env={**os.environ, "LOG_LEVEL": "DEBUG"},
+    )
+    assert done.returncode == 0, done.stderr
+    output = done.stderr + done.stdout
+    assert "Phonemes" not in output
+    # The library's own handler writes "DEBUG    [file.py:N] ..." lines; none may get out.
+    assert not [line for line in output.splitlines() if line.startswith(("DEBUG", "INFO"))]

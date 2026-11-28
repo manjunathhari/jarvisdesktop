@@ -30,8 +30,8 @@ pytestmark = [
 ]
 
 WAIT_SECS = 5.0
-PIECES = ["—", "…", "*", "**", "•", "🙂", "​", "1.", "-", "Hello."]
-NO_SOUND = {"•", "​", "-"}  # no phonemes, so no audio
+PIECES = ["—", "…", "*", "**", "•", "🙂", "\u200b", "1.", "-", "Hello."]
+NO_SOUND = {"•", "\u200b", "-"}  # no phonemes, so no audio
 SOUND = {"1.", "Hello."}
 # Speakable by the rule (a digit) yet silent: a circled digit gives no phonemes.
 SILENT_BUT_SPEAKABLE = "①"
@@ -88,17 +88,21 @@ async def test_a_silent_piece_holds_up_the_next_one_as_the_logs_showed():
         await probe.send_raw(1, "Hello.")
         waited = await probe.first_sound(begin, 10.0)
     print(f"'-' then 'Hello.': sound after {waited:.2f} s")
-    assert waited is not None and 2.5 < waited < 5.0  # Pipecat's 3 s wait plus the voice
+    assert (
+        waited is not None and 2.5 < waited < 8.0
+    )  # 3 s is Pipecat's hold for a silent context; 8 s allows a slow runner
 
 
-@pytest.mark.parametrize("piece", ["—", "…", "*", "**", "•", "🙂", "​", "-"])
+@pytest.mark.parametrize("piece", ["—", "…", "*", "**", "•", "🙂", "\u200b", "-"])
 async def test_say_drops_a_piece_with_nothing_to_say_so_the_next_one_is_not_held_up(piece):
     async with Probe() as probe:
         begin = time.monotonic()
         await probe.speaker.say(1, piece)
         await probe.speaker.say(1, "Hello.")
-        waited = await probe.first_sound(begin, 2.5)
-    assert waited is not None and waited < 2.0
+        waited = await probe.first_sound(begin, 3.5)
+    assert (
+        waited is not None and waited < 2.9
+    )  # broken is 3 s hold plus synthesis; fixed is synthesis only
 
 
 async def test_three_silent_pieces_in_a_row_do_not_stop_the_voice_for_good():

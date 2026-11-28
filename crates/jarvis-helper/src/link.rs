@@ -171,8 +171,9 @@ impl HelperVoice {
 /// True when the text has at least one letter or digit in any script. Text without one (a dash,
 /// an ellipsis, a bullet, an emoji, a zero-width space) has nothing to say: the voice makes no
 /// sound of it and its queue waits a few seconds for sound that never comes. `char::is_alphanumeric`
-/// here and Python's `str.isalnum` in helper/jarvis_voice_helper/text.py (`speakable`) agree on
-/// this; keep the two in step.
+/// here and Python's `str.isalnum` in helper/jarvis_voice_helper/text.py (`speakable`) agree except
+/// for lone Indic vowel signs and circled letters, where Rust may send and Python drops (both
+/// harmless); keep the two in step.
 pub fn speakable(text: &str) -> bool {
     text.chars().any(char::is_alphanumeric)
 }

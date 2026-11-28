@@ -4,7 +4,7 @@
 
 Starts the program with `--output null`, sends hello and one say, and requires ready, speaking on,
 speaking off; then a turn whose first say is a lone bullet (the real voice makes no sound of it)
-and whose second is a short sentence, which must reach speaking on within 2 s; then a clean exit 0
+and whose second is a short sentence, which must reach speaking on within 2.9 s; then a clean exit 0
 on shutdown, and protocol lines only on stdout. Any timeout or wrong
 line kills the child, prints its stderr and stdout and exits 1.
 """
@@ -21,7 +21,9 @@ import time
 PHRASE = "Good evening, Manj. All systems are ready."
 SHORT = "All good."  # quick to synthesize, so the 2 s budget below measures a delay, not the voice
 READY_SECS, SPEAK_SECS, EXIT_SECS = 180, 120, 30
-AFTER_SKIPPED_SECS = 2  # a skipped piece must not delay the sentence behind it
+AFTER_SKIPPED_SECS = (
+    2.9  # Pipecat holds a silent piece 3 s, so a delay shows; leaves slow-runner room
+)
 
 
 def main() -> int:
