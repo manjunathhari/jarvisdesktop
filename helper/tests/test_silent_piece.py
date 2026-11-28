@@ -99,3 +99,15 @@ async def test_say_drops_a_piece_with_nothing_to_say_so_the_next_one_is_not_held
         await probe.speaker.say(1, "Hello.")
         waited = await probe.first_sound(begin, 2.5)
     assert waited is not None and waited < 2.0
+
+
+async def test_three_silent_pieces_in_a_row_do_not_stop_the_voice_for_good():
+    async with Probe() as probe:
+        for turn in (1, 2, 3):
+            await probe.speaker.say(turn, SILENT_BUT_SPEAKABLE)
+        await asyncio.sleep(11)  # three silent contexts, 3 s each
+        assert not probe.on_times
+        begin = time.monotonic()
+        await probe.speaker.say(4, "Hello.")
+        waited = await probe.first_sound(begin, 3.0)
+    assert waited is not None

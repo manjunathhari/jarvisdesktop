@@ -130,6 +130,10 @@ def kokoro_tts(settings: Settings) -> FrameProcessor:
     return KokoroTTSService(
         model_path=settings.model_path,
         voices_path=settings.voices_path,
+        # Pipecat writes a service off after 3 silent contexts in a row and gives it no more work.
+        # Here a silent context is one odd piece of text (the voice is local and fine), and the
+        # SilenceWatch still reports each one, so the voice must not be written off for it.
+        max_consecutive_zero_audio_contexts=0,
         settings=KokoroTTSService.Settings(
             voice=settings.voice, language=Language.EN_GB, speed=speed
         ),
