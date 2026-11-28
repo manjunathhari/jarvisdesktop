@@ -14,11 +14,12 @@ Kokoro speaks something for them, which a listener does not want either.
 import asyncio
 import os
 import time
+from itertools import pairwise
 
 import pytest
 from pipecat.frames.frames import TTSSpeakFrame
 
-from jarvis_voice_helper.pipeline import PipecatSpeaker, null_output
+from jarvis_voice_helper.pipeline import SAMPLE_RATE, PipecatSpeaker, null_output
 from jarvis_voice_helper.protocol import Settings
 
 MODEL = os.environ.get("JARVIS_KOKORO_MODEL")
@@ -124,24 +125,64 @@ LONG_FIRST_SENTENCE = (
 
 
 async def test_a_short_first_piece_gives_the_first_sound_sooner():
-    async def first_sound_ms(max_words: int) -> float:
-        probe = Probe()
-        probe.speaker = PipecatSpeaker(
-            probe._on_speaking, sink_factory=null_output, first_chunk_max_words=max_words
+    async def run(max_words: int, turn: int = 2):
+        """One turn on the real voice: (first sound ms, events with times, seconds of audio)."""
+        events: list[tuple[float, bool]] = []
+        audio = {"bytes": 0}
+
+        def sink_factory(settings):
+            sink = null_output(settings)
+            write = sink.write_audio_frame
+
+            async def counting(frame):
+                audio["bytes"] += len(frame.audio)
+                return await write(frame)
+
+            sink.write_audio_frame = counting
+            return sink
+
+        speaker = PipecatSpeaker(
+            lambda on, _turn: events.append((time.monotonic(), on)),
+            sink_factory=sink_factory,
+            first_chunk_max_words=max_words,
         )
-        async with probe:
-            await probe.speaker.say(1, "Warm up.")  # the first call loads the model; not measured
-            await probe.first_sound(time.monotonic(), 20.0)
-            await asyncio.sleep(1.5)  # let it finish
-            probe.on_times.clear()
+        await speaker.start(Settings("bm_george", 1.0, MODEL, VOICES, None))
+        try:
+            await speaker.say(1, "Warm up.")  # the first call loads the model; not measured
+            deadline = time.monotonic() + 30
+            while (not events or events[-1][1]) and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            events.clear()
+            audio["bytes"] = 0
             begin = time.monotonic()
-            await probe.speaker.say(2, LONG_FIRST_SENTENCE)
-            waited = await probe.first_sound(begin, 20.0)
-        assert waited is not None
-        return waited * 1000
+            await speaker.say(turn, LONG_FIRST_SENTENCE)
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                await asyncio.sleep(0.1)
+                if events and not events[-1][1]:
+                    await asyncio.sleep(1.0)  # a late `on` after an `off` would show here
+                    if not events[-1][1]:
+                        break
+        finally:
+            await speaker.close()
+        assert events
+        return (
+            (events[0][0] - begin) * 1000,
+            [(round(t - begin, 2), on) for t, on in events],
+            audio["bytes"] / 2 / SAMPLE_RATE,
+        )
 
     # Best of three each, to keep a busy runner from deciding it.
-    on = min([await first_sound_ms(12) for _ in range(3)])
-    off = min([await first_sound_ms(0) for _ in range(3)])
+    split_runs = [await run(12) for _ in range(3)]
+    plain_runs = [await run(0) for _ in range(3)]
+    on, off = min(r[0] for r in split_runs), min(r[0] for r in plain_runs)
     print(f"first_sound_ms split_on={on:.0f} split_off={off:.0f}")
+    print(f"events split_on={split_runs[0][1]} split_off={plain_runs[0][1]}")
+    print(f"audio_secs split_on={split_runs[0][2]:.2f} split_off={plain_runs[0][2]:.2f}")
     assert on <= off * 1.1  # the split is not slower (10% for timing noise)
+    for _ms, events, _secs in split_runs:
+        flags = [flag for _t, flag in events]
+        assert flags[0] and not flags[-1]  # the turn ends in off
+        assert all(a != b for a, b in pairwise(flags))  # on, off, on, off...
+    for _ms, _events, secs in split_runs:
+        assert abs(secs - plain_runs[0][2]) <= 0.1 * plain_runs[0][2]  # no words lost

@@ -33,78 +33,23 @@ MIN_SPEED, MAX_SPEED = 0.5, 2.0  # the range Kokoro accepts
 START_TIMEOUT_SECS = 60.0
 CLOSE_TIMEOUT_SECS = 5.0
 FIRST_CHUNK_MAX_WORDS = 12  # Task 3 moves this into `hello`; 0 turns the short first piece off
-HOLD_OFF_MAX_SECS = 15.0  # a held `speaking off` is sent after this long whatever happens
 
 
 class Reporter(FrameProcessor):
-    """First processor in the pipeline: turns the output's speaking frames into `on_speaking`.
-
-    The two pieces of one split `say` are two contexts, and the output goes quiet for a moment
-    between them while the second is made. The app must still see one stretch of speaking, so
-    while such a pair is open (`open_pair` .. `close_pair`) an `off` is held back, and the `on`
-    of the second piece that follows is dropped. A held `off` is always sent in the end: when the
-    second piece turns out to make no sound (`close_pair`), on `reset` (stop), on `release`
-    (close, failure) and, as a last resort, after HOLD_OFF_MAX_SECS.
-    """
+    """First processor in the pipeline: turns the output's speaking frames into `on_speaking`."""
 
     def __init__(self, on_speaking: OnSpeaking):
         super().__init__()
         self._on_speaking = on_speaking
         self.turn = 0
-        self._pair_open = False
-        self._held_off = False
-        self._hold_timer: asyncio.TimerHandle | None = None
-
-    def open_pair(self) -> None:
-        """The first piece of a split `say` has started; its second piece follows."""
-        self._pair_open = True
-
-    def close_pair(self, got_audio: bool) -> None:
-        """The second piece is done. With no sound from it nothing follows a held `off`."""
-        self._pair_open = False
-        if self._held_off and not got_audio:
-            self.release()
-
-    def reset(self) -> None:
-        """Stop: no pair is open any more, and an `off` held back is sent now."""
-        self._pair_open = False
-        self.release()
-
-    def release(self) -> None:
-        """Send an `off` that is being held, if there is one."""
-        if self._hold_timer is not None:
-            self._hold_timer.cancel()
-            self._hold_timer = None
-        if self._held_off:
-            self._held_off = False
-            self._on_speaking(False, self.turn)
-
-    def _hold(self) -> None:
-        self._held_off = True
-        self._hold_timer = asyncio.get_running_loop().call_later(HOLD_OFF_MAX_SECS, self._timed_out)
-
-    def _timed_out(self) -> None:
-        self._hold_timer = None
-        self._pair_open = False
-        self.release()
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
         if direction == FrameDirection.UPSTREAM:
             if isinstance(frame, BotStartedSpeakingFrame):
-                if self._held_off:  # the second piece of a pair: still the same stretch
-                    self._held_off = False
-                    if self._hold_timer is not None:
-                        self._hold_timer.cancel()
-                        self._hold_timer = None
-                else:
-                    self._on_speaking(True, self.turn)
+                self._on_speaking(True, self.turn)
             elif isinstance(frame, BotStoppedSpeakingFrame):
-                if self._pair_open:
-                    if not self._held_off:
-                        self._hold()
-                else:
-                    self._on_speaking(False, self.turn)
+                self._on_speaking(False, self.turn)
         await self.push_frame(frame, direction)
 
 
@@ -125,17 +70,13 @@ class SilenceWatch(FrameProcessor):
     finish in the order they were sent, and the counts logged come from the text we sent.
     """
 
-    def __init__(self, reporter: Reporter | None = None):
+    def __init__(self):
         super().__init__()
-        self._reporter = reporter
-        # counts of each piece sent, oldest first, and its place in a split say (or None)
-        self._sent: deque[tuple[str, str | None]] = deque()
-        # context id -> (counts, got audio, place in a split say)
-        self._started: dict[str, tuple[str, bool, str | None]] = {}
+        self._sent: deque[str] = deque()  # counts of each piece sent, oldest first
+        self._started: dict[str, tuple[str, bool]] = {}  # context id -> (counts, got audio)
 
-    def sent(self, text: str, pair: str | None = None) -> None:
-        """`pair` is "first" or "second" for the two pieces of one split `say`, else None."""
-        self._sent.append((_counts(text), pair))
+    def sent(self, text: str) -> None:
+        self._sent.append(_counts(text))
 
     def forget(self) -> None:
         """An interruption drops every piece that has not finished."""
@@ -147,19 +88,14 @@ class SilenceWatch(FrameProcessor):
         if direction == FrameDirection.DOWNSTREAM:
             context = getattr(frame, "context_id", None)
             if isinstance(frame, TTSStartedFrame) and context:
-                counts, pair = self._sent.popleft() if self._sent else (_counts(""), None)
-                self._started[context] = (counts, False, pair)
-                if pair == "first" and self._reporter:
-                    self._reporter.open_pair()
+                counts = self._sent.popleft() if self._sent else _counts("")
+                self._started[context] = (counts, False)
             elif isinstance(frame, TTSAudioRawFrame) and context in self._started:
-                counts, _, pair = self._started[context]
-                self._started[context] = (counts, True, pair)
+                self._started[context] = (self._started[context][0], True)
             elif isinstance(frame, TTSStoppedFrame) and context in self._started:
-                counts, got_audio, pair = self._started.pop(context)
+                counts, got_audio = self._started.pop(context)
                 if not got_audio:
                     logger.warning(f"unspoken piece: {counts}")
-                if pair == "second" and self._reporter:
-                    self._reporter.close_pair(got_audio)
         await self.push_frame(frame, direction)
 
 
@@ -285,7 +221,7 @@ class PipecatSpeaker:
         self._first_chunk_max_words = first_chunk_max_words
         self._turn_started: int | None = None  # the turn whose first speakable `say` was seen
         self._reporter = Reporter(on_speaking)
-        self._watch = SilenceWatch(self._reporter)
+        self._watch = SilenceWatch()
         self._tts_factory = tts_factory
         self._sink_factory = sink_factory
         self._worker: PipelineWorker | None = None
@@ -328,7 +264,6 @@ class PipecatSpeaker:
         await asyncio.wait({task})
         if self._closing:
             await asyncio.Event().wait()
-        self._reporter.release()  # never leave the app thinking it is still being spoken to
         exc = None if task.cancelled() else task.exception()
         return type(exc).__name__ if exc else "PipelineEnded"
 
@@ -345,14 +280,12 @@ class PipecatSpeaker:
         # Each piece is its own frame, so its own context: Pipecat 1.17.0 hands a TTSSpeakFrame's
         # text to the voice whole (it does not split it into sentences), so the short first piece
         # is made and played without waiting for the rest.
-        for index, piece in enumerate(pieces):
-            place = None if len(pieces) == 1 else ("first", "second")[index]
-            self._watch.sent(piece, place)
+        for piece in pieces:
+            self._watch.sent(piece)
             await self._worker.queue_frame(TTSSpeakFrame(piece))
 
     async def stop(self) -> None:
         self._turn_started = None  # the next say is the first of its turn again
-        self._reporter.reset()
         if self._worker is not None:
             self._watch.forget()
             await self._worker.queue_frame(InterruptionFrame())
@@ -360,7 +293,6 @@ class PipecatSpeaker:
     async def close(self) -> None:
         worker, task = self._worker, self._runner_task
         self._closing = True
-        self._reporter.release()
         self._worker = self._runner_task = None
         if worker is None or task is None:
             return
