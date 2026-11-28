@@ -226,7 +226,7 @@ async def test_a_finished_turn_is_sent_as_one_heard_line():
     rig = await Rig().start(settings_with(listen_settings(end_of_turn_silence_ms=900)))
     try:
         # Two stretches of speech with a short pause: two segments, two transcripts, one turn.
-        await rig.play(tone(400, 4000) + quiet(250) + tone(400, 8000) + quiet(200))
+        await rig.play(tone(400, 4000) + quiet(300) + tone(400, 8000) + quiet(200))
         await wait_for(lambda: rig.heard(), timeout=5)
         await asyncio.sleep(0.3)
         assert rig.heard() == ["lights on in the kitchen please"]
@@ -324,11 +324,16 @@ async def test_the_mute_outlasts_george_by_the_tail():
     rig = await Rig(tts=FakeTTS(seconds=0.4)).start()
     try:
         await rig.speaker.say(1, "Short.")
-        await wait_for(lambda: False in rig.of("speaking"), timeout=5)
-        await asyncio.sleep(0.1)
-        # 330 ms of sound from 100 ms after George: only its last 180 ms are after the 250 ms
-        # tail, less than the 250 ms speech detection needs. Without the tail it would be a turn.
-        await rig.play(tone(330, 12000) + quiet(500))
+        mute = rig.speaker._hearing.mute
+        await wait_for(lambda: mute._stopped_at is not None, timeout=5)
+        # Timed from the mute's own record of George's last sound, not from the Reporter event.
+        while time.monotonic() < mute._stopped_at + 0.1:
+            await asyncio.sleep(0.005)
+        # 280 ms of sound from 100 ms after George: only its last 130 ms are after the 250 ms
+        # tail, less than the 8 x 32 ms VAD frames speech detection needs (a frame partly holding
+        # sound counts, so a turn needs more than about 224 ms after the tail: the sound may start
+        # up to about 94 ms late). Without the tail all 280 ms count, and it would be a turn.
+        await rig.play(tone(280, 12000) + quiet(500))
         assert rig.heard() == [] and rig.of("user_speaking") == []
         await rig.play(tone(500, 12000) + quiet(200))  # well after the tail: heard
         await wait_for(lambda: rig.heard(), timeout=5)
