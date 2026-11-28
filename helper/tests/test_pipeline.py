@@ -572,9 +572,7 @@ class RecordingTTS(FakeTTS):
 
 
 async def start_recording_speaker(events, stamps=None, **kwargs):
-    tts_args = {
-        k: v for k, v in kwargs.items() if k in ("hold_after_first", "silent_word", "stop_timeout")
-    }
+    tts_args = {k: v for k, v in kwargs.items() if k in ("hold_after_first", "stop_timeout")}
     tts = RecordingTTS(seconds=0.2, **tts_args)
     sink = CollectingSink()
 

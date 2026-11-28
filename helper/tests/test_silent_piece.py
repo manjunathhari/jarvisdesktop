@@ -119,14 +119,19 @@ async def test_three_silent_pieces_in_a_row_do_not_stop_the_voice_for_good():
 
 
 LONG_FIRST_SENTENCE = (
-    "The old lighthouse keeper, a patient and careful man called Odo, climbed the long winding "
-    "stairs every single evening to light the great lamp before the ships came in from the sea."
-)
+    "The old lighthouse keeper, a patient man called Odo, climbed the long winding stairs "
+    "every evening to light the great lamp before the ships came in."
+)  # 26 words: the mark after word 9 leaves 17, within 4 times 9, so the split applies
+RUN_CEILING_SECS = 90.0  # only matters if something is truly broken
 
 
 async def test_a_short_first_piece_gives_the_first_sound_sooner():
-    async def run(max_words: int, turn: int = 2):
-        """One turn on the real voice: (first sound ms, events with times, seconds of audio)."""
+    async def run(max_words: int, offs_expected: int):
+        """One turn on the real voice: (first sound ms, events with times, seconds of audio).
+
+        The turn is over when `offs_expected` offs have arrived (one per piece sent), whatever
+        the speed of the machine; then a short settle shows any stray event.
+        """
         events: list[tuple[float, bool]] = []
         audio = {"bytes": 0}
 
@@ -141,6 +146,15 @@ async def test_a_short_first_piece_gives_the_first_sound_sooner():
             sink.write_audio_frame = counting
             return sink
 
+        async def until(predicate, what):
+            deadline = time.monotonic() + RUN_CEILING_SECS
+            while not predicate():
+                assert time.monotonic() < deadline, f"timed out waiting for {what}"
+                await asyncio.sleep(0.05)
+
+        def offs():
+            return sum(1 for _t, on in events if not on)
+
         speaker = PipecatSpeaker(
             lambda on, _turn: events.append((time.monotonic(), on)),
             sink_factory=sink_factory,
@@ -149,40 +163,28 @@ async def test_a_short_first_piece_gives_the_first_sound_sooner():
         await speaker.start(Settings("bm_george", 1.0, MODEL, VOICES, None))
         try:
             await speaker.say(1, "Warm up.")  # the first call loads the model; not measured
-            deadline = time.monotonic() + 30
-            while (not events or events[-1][1]) and time.monotonic() < deadline:
-                await asyncio.sleep(0.05)
+            await until(lambda: offs() == 1, "the warm-up to end")
             events.clear()
             audio["bytes"] = 0
             begin = time.monotonic()
-            await speaker.say(turn, LONG_FIRST_SENTENCE)
-            deadline = time.monotonic() + 60
-            while time.monotonic() < deadline:
-                await asyncio.sleep(0.1)
-                if events and not events[-1][1]:
-                    await asyncio.sleep(1.0)  # a late `on` after an `off` would show here
-                    if not events[-1][1]:
-                        break
+            await speaker.say(2, LONG_FIRST_SENTENCE)
+            await until(lambda: offs() >= offs_expected, f"{offs_expected} off(s) of the turn")
+            await asyncio.sleep(1.0)  # settle: a stray event would show
         finally:
             await speaker.close()
-        assert events
         return (
             (events[0][0] - begin) * 1000,
             [(round(t - begin, 2), on) for t, on in events],
             audio["bytes"] / 2 / SAMPLE_RATE,
         )
 
-    # Best of three each, to keep a busy runner from deciding it.
-    split_runs = [await run(12) for _ in range(3)]
-    plain_runs = [await run(0) for _ in range(3)]
-    on, off = min(r[0] for r in split_runs), min(r[0] for r in plain_runs)
-    print(f"first_sound_ms split_on={on:.0f} split_off={off:.0f}")
-    print(f"events split_on={split_runs[0][1]} split_off={plain_runs[0][1]}")
-    print(f"audio_secs split_on={split_runs[0][2]:.2f} split_off={plain_runs[0][2]:.2f}")
-    assert on <= off * 1.1  # the split is not slower (10% for timing noise)
-    for _ms, events, _secs in split_runs:
-        flags = [flag for _t, flag in events]
-        assert flags[0] and not flags[-1]  # the turn ends in off
-        assert all(a != b for a, b in pairwise(flags))  # on, off, on, off...
-    for _ms, _events, secs in split_runs:
-        assert abs(secs - plain_runs[0][2]) <= 0.1 * plain_runs[0][2]  # no words lost
+    on_ms, on_events, on_secs = await run(12, offs_expected=2)  # two pieces: an off for each
+    off_ms, off_events, off_secs = await run(0, offs_expected=1)
+    print(f"first_sound_ms split_on={on_ms:.0f} split_off={off_ms:.0f}")
+    print(f"events split_on={on_events} split_off={off_events}")
+    print(f"audio_secs split_on={on_secs:.2f} split_off={off_secs:.2f}")
+    assert on_ms <= off_ms * 1.1  # the split is not slower (10% for timing noise)
+    flags = [flag for _t, flag in on_events]
+    assert flags[0] and not flags[-1]  # the turn ends in off
+    assert all(a != b for a, b in pairwise(flags))  # on, off, on, off...
+    assert abs(on_secs - off_secs) <= 0.1 * off_secs  # no words lost
