@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-*Status: written 28 Nov 2026, awaiting Manj's review. Repo `manjunathhari/jarvisdesktop`, `main` = `16b4b16` (slice 1 merged, build 24 live-checked). Branch: `voice-slice-2`.*
+*Status: written 28 Nov 2026; Manj answered the three choices the same evening (below). Awaiting his go-ahead to start. Repo `manjunathhari/jarvisdesktop`, `main` = `16b4b16` (slice 1 merged, build 24 live-checked). Branch: `voice-slice-2`.*
 
 **Goal:** George starts speaking sooner, and once JARVIS is awake the Pipecat helper does the hearing: it hears the request, knows when Manj has finished, and when he talks over George it dips, stops and takes the new words as the next request.
 
@@ -10,17 +10,19 @@
 
 **Tech Stack:** Python 3.12, uv, `pipecat-ai[kokoro,whisper]==1.17.0` (+ `[local]` in the `audio` extra), faster-whisper 1.2.x (CTranslate2, CPU, int8), Silero VAD and Smart Turn v3.2 (both ship inside the Pipecat package, run on onnxruntime, no torch), PyInstaller. Rust: `jarvis-core`, `jarvis-helper`, `jarvis-fetch`, the app crate.
 
-**Spec:** `.10x/specs/2026-11-27-voice-upgrade-design.md` (project doc `claude/voice-upgrade-design.md`), revision 2. This plan makes three additions to it, listed under "Choices for Manj"; the design is updated to revision 3 when he approves them.
+**Spec:** `.10x/specs/2026-11-27-voice-upgrade-design.md` (project doc `claude/voice-upgrade-design.md`), revision 2. This plan changes three things in it, listed under "Manj's choices"; the design is updated to revision 3 in Task 10.
 
 ## Operating rule
 
 As in slice 1: one task at a time, an independent review and its fixes after each. Work stays on the branch; pushing the branch for CI is allowed, nothing else leaves it. The helper tag (`voice-helper-v2`), the merge and the install each need Manj's go-ahead; he publishes the tag and merges himself (this session cannot push tags, and `main` needs his admin merge). If the code or Pipecat shows a step here is wrong, the mismatch is recorded as a ruling and the work continues.
 
-## Choices for Manj
+## Manj's choices (28 Nov, 19:40)
 
-- **C-1. Talk-over needs headphones until slice 3.** Echo cancellation is slice 3. Without it, on speakers, George would hear himself and stop himself, which the design names as a failure. So talk-over is active only when `mic_open_while_speaking = true` **and** a new line `on_headphones = true` is in `voice.toml`. Default `on_headphones = false`: on speakers the helper does not listen while George speaks, as today. His recommended block stays valid as it is. Slice 3 removes the need for the line on speakers.
-- **C-2. Both programs keep the microphone open; only one listens.** Windows lets two programs hold the same microphone. The app's ears and the helper each keep their own stream open and one of them ignores the sound, decided by the router. Opening and closing the device at each hand-off costs up to a few hundred milliseconds and would clip the first word after "Hey Jarvis". The Windows microphone light is on all the time, as it is today with the wake word.
-- **C-3. A second speech-recognition download.** faster-whisper `small.en` is about 480 MB, fetched once and checksum-pinned like the others. The app's own Whisper files stay, because the app still hears when the helper is unavailable. First start after this update downloads the new helper (about 150 MB expected) and this model.
+- **C-1. Talk-over is on by default, speakers included.** *(Manj; the plan had proposed headphones only.)* Talk-over follows `mic_open_while_speaking`, which is `true` by default as in his settings block. There is no `on_headphones` line. He accepted that on speakers George may stop himself until slice 3 adds echo cancellation. This overrides the design's rule that talk-over on speakers ships only at zero self-interruptions; revision 3 records it. Two things follow, both in this plan:
+  - **An own-voice guard (Claude's addition).** When George is cut off by his own sound, the "interrupting words" are his own. Without a guard they would go to Claude as a new request, be answered, and be heard again: a loop of paid calls. The app drops heard text that matches what George was just saying, and counts it in the log.
+  - **One line turns talk-over off:** `mic_open_while_speaking = false`. Then the helper ignores sound while George speaks, as build 24 does.
+- **C-2. Both programs keep the microphone open; only one listens.** *(Manj: yes.)* Windows lets two programs hold the same microphone. The app's ears and the helper each keep their own stream open and one of them ignores the sound, decided by the router. The Windows microphone light is on all the time, as it is today with the wake word.
+- **C-3. The helper hears with faster-whisper `base.en`, about 140 MB.** *(Manj; the design named `small.en`.)* A smaller download and less work for the PC. It mishears more often than `small.en`, which is what the app's own ears use today, so requests heard by the helper may be less accurate than in build 24. The model is named in one place (`install.rs` and `helper.yml`), so moving to `small.en` later is a change of name and checksums. The app's own Whisper files stay, because the app still hears when the helper is unavailable.
 
 ## Global Constraints
 
@@ -30,10 +32,10 @@ As in slice 1: one task at a time, an independent review and its fixes after eac
 - **Pinned versions:** Python 3.12; `pipecat-ai==1.17.0`; `helper/uv.lock` committed; CI uses `uv sync --locked`.
 - **Nothing said is logged** at `info` or above, in the app or the helper: no heard text, no reply text, no phonemes. Counts and timings only. The helper's own `heard` line goes to stdout (the protocol), never to stderr.
 - **Never silently mute, never silently deaf.** If the helper cannot listen, the app's ears listen as in build 24. At every moment while JARVIS is not in "mic off", exactly one of {app ears, helper} is listening for commands, or the app is listening for the wake word.
-- **George never interrupts himself.** With default settings on speakers the helper is deaf while George speaks.
+- **George's own voice never becomes a request.** Talk-over is on by default (C-1), so on speakers he may cut himself off; what he was saying must never be sent to Claude as a new request. With `mic_open_while_speaking = false` the helper is deaf while George speaks and for 250 ms after.
 - **Existing behaviour is frozen** except where a task says otherwise: wake word, approvals, news wall, Board, typed input, the follow-up window (30 s) and the 10 s listen timeout behave as in build 24. Staying awake and the one-word rule are slice 3. No existing test is weakened.
 - **Protocol:** UTF-8, one JSON object per line, `protocol` = 2. Stdout carries protocol lines only. Either side ignores an unknown `type` or field. A helper and an app with different protocol numbers refuse each other (`bad_hello`), and the app falls back.
-- **Hearing engine:** faster-whisper `small.en`, CPU, `compute_type="int8"`, language English. Speech detection: Silero. End of turn: Smart Turn v3 when `smart_turn = true`, else fixed silence of `end_of_turn_silence_ms`.
+- **Hearing engine:** faster-whisper `base.en`, CPU, `compute_type="int8"`, language English. Speech detection: Silero. End of turn: Smart Turn v3 when `smart_turn = true`, else fixed silence of `end_of_turn_silence_ms`.
 - **Exact screen copy is unchanged** from slice 1. No new on-screen text in this slice.
 - **CI:** `helper.yml` keeps its jobs and gains the listening self-test on the frozen program. `ci.yml` unchanged.
 - **Live tests:** scripted, fictional phrases only.
@@ -41,7 +43,7 @@ As in slice 1: one task at a time, an independent review and its fixes after eac
 ## Review Focus
 
 1. **Who is listening after a hand-off goes wrong.** The helper dies, restarts, or falls back to built-in George while it was the listener. The app's ears must take over at once, and must hand back when a helper is ready again. Never both, never neither. (Tasks 8, 9)
-2. **George on speakers with default settings.** No `on_headphones` line: the helper must be deaf while he speaks, including the tail of the sound after `speaking off`. (Tasks 5, 9)
+2. **George on speakers hears himself.** With talk-over on he may stop himself; his own words must be dropped, never answered, and never loop. With `mic_open_while_speaking = false` the helper must be deaf while he speaks, including the tail of the sound after `speaking off`. (Tasks 4, 5, 7, 9)
 3. **A talked-over reply keeps arriving.** Later sentences, a tool action, or an approval request from the old turn reach the app after the interruption. None is spoken or acted on; the new request runs. (Task 7)
 4. **Whisper inventing words from silence or noise** ("Thank you.", "you", bracketed sounds), and one-syllable sounds during talk-over. They must not become requests or stop George. (Tasks 4, 5, 9)
 5. **Awkward first pieces of a reply:** nothing speakable (a symbol, an emoji, a dash, spaces), or a first sentence with an abbreviation ("Dr. Rao, ...") or a number ("3.5 cm"). No silent wait, no audible wrong split. (Tasks 1, 2)
@@ -59,10 +61,10 @@ As in slice 1: one task at a time, an independent review and its fixes after eac
 | `helper/jarvis_voice_helper/pipeline.py` | modify | builds the two-sided pipeline; output applies `Gain` |
 | `helper/jarvis_voice_helper/selftest.py` | modify | `--selftest-listen` |
 | `helper/tests/fixtures/protocol_v2.jsonl` | new | one contract file read by the Python and the Rust tests |
-| `crates/jarvis-core/src/coordinator.rs`, `runtime.rs` | modify | turn numbers, `Event::Interrupted` |
+| `crates/jarvis-core/src/coordinator.rs`, `runtime.rs` | modify | turn numbers, `Event::Interrupted`, the own-voice guard |
 | `crates/jarvis-helper/src/protocol.rs`, `link.rs` | modify | protocol 2, `listen`, new events |
 | `crates/jarvis-helper/src/hearing.rs` | new | `route`: who listens (pure) |
-| `crates/jarvis-helper/src/install.rs`, `voice_config.rs` | modify | helper v2, Whisper files, `on_headphones` |
+| `crates/jarvis-helper/src/install.rs`, `voice_config.rs` | modify | helper v2, Whisper files, settings for the helper |
 | `app/src-tauri/src/voice_mode.rs`, `lib.rs` | modify | wiring |
 | `.github/workflows/helper.yml`, `helper/jarvis-voice-helper.spec` | modify | freeze and test the listening helper |
 
@@ -120,7 +122,7 @@ App to helper:
   "listen":{"enabled":true,"whisper_path":"...","input_device":null,
             "vad_threshold":0.5,"vad_min_speech_ms":250,"vad_pre_roll_ms":300,
             "smart_turn":true,"end_of_turn_silence_ms":700,"max_turn_s":30},
-  "talk_over":{"enabled":false,"duck_on_speech":true,"duck_volume":0.3,"duck_fade_ms":80,
+  "talk_over":{"enabled":true,"duck_on_speech":true,"duck_volume":0.3,"duck_fade_ms":80,
                "barge_in_after_ms":300,"stop_fade_ms":60,
                "resume_if_false_alarm":true,"resume_fade_ms":250}}}
 {"type":"say","turn":7,"text":"..."}
@@ -139,7 +141,7 @@ Helper to app:
 ```
 - `listen.enabled = false`, or a missing `listen` block: the helper opens no microphone and `ready.listens` is false.
 - `ready.listens` is false, with an `error` code `no_input_device` sent before `ready`, when the microphone cannot be opened; the helper still speaks. New error code `whisper_missing` (exit 3) when `whisper_path` lacks its files.
-- `talk_over.enabled` is computed by the app (Task 8): `mic_open_while_speaking && on_headphones`.
+- `talk_over.enabled` is `mic_open_while_speaking` from `voice.toml` (default true, C-1).
 - `heard.text` is one line, trimmed, never empty. `interrupted.turn` is the turn George was speaking.
 - Rust: `ToHelper::Listen { on: bool }`; `FromHelper::{UserSpeaking { on }, Heard { text }, Interrupted { turn }}`; `Ready` gains `listens: bool` (absent = false); `HelperSettings` gains `first_chunk_max_words: u32`, `listen: Option<ListenSettings>`, `talk_over: TalkOverSettings` with the fields above.
 
@@ -159,7 +161,7 @@ Helper to app:
 - Produces: `PipecatSpeaker.listen(on: bool)`; `main.run` handles `listen` and writes `heard` / `user_speaking`.
 - Produces: `--selftest-listen --model --voices --whisper`: synthesises "The lighthouse keeper climbed the stairs." with Kokoro, resamples to 16 kHz, feeds it through the same VAD, Whisper and turn pipeline from a file-backed input, and exits 0 only if the heard text contains `lighthouse` and `stairs` (case-insensitive). Prints `heard_ms` and nothing of the text.
 
-Pipeline: `transport.input()` (16 kHz mono, `audio_in_filter=ListenGate`) → `WhisperSTTService(settings=Settings(model=<whisper_path>, language=EN), device="cpu", compute_type="int8")` → `LLMUserAggregator` from `LLMContextAggregatorPair(LLMContext(), user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer(params=VADParams(confidence=vad_threshold, start_secs=vad_min_speech_ms/1000, stop_secs=0.2)), user_turn_strategies=..., user_mute_strategies=[SpeakingPlusTail(tail_ms=250)]))` → `Bridge` → Kokoro → output. Stop strategy: `TurnAnalyzerUserTurnStopStrategy(turn_analyzer=LocalSmartTurnAnalyzerV3(cpu_count=1))` when `smart_turn`, else `SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=end_of_turn_silence_ms/1000)`. `Bridge` drops every `LLMContextFrame` (nothing downstream may treat it as a prompt). `heard` is sent from the aggregator's `on_user_turn_stopped` event with the message content, trimmed to one line; empty content sends nothing. A turn longer than `max_turn_s` is ended and sent. `vad_pre_roll_ms` is the audio kept from just before speech starts (Smart Turn's `pre_speech_ms`, and the STT's own pre-speech buffer if it has one; record which exist). In this task George's speech always mutes the user, and the mute lasts until 250 ms after his last sound was handed to the device, because the helper reports "finished" before the sound has fully played: `hearing.SpeakingPlusTail(BaseUserMuteStrategy)` with `tail_ms = 250`, used in place of `AlwaysUserMuteStrategy`. Talk-over is Task 5.
+Pipeline: `transport.input()` (16 kHz mono, `audio_in_filter=ListenGate`) → `WhisperSTTService(settings=Settings(model=<whisper_path>, language=EN), device="cpu", compute_type="int8")` → `LLMUserAggregator` from `LLMContextAggregatorPair(LLMContext(), user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer(params=VADParams(confidence=vad_threshold, start_secs=vad_min_speech_ms/1000, stop_secs=0.2)), user_turn_strategies=..., user_mute_strategies=[SpeakingPlusTail(tail_ms=250)]))` → `Bridge` → Kokoro → output. Stop strategy: `TurnAnalyzerUserTurnStopStrategy(turn_analyzer=LocalSmartTurnAnalyzerV3(cpu_count=1))` when `smart_turn`, else `SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=end_of_turn_silence_ms/1000)`. `Bridge` drops every `LLMContextFrame` (nothing downstream may treat it as a prompt). `heard` is sent from the aggregator's `on_user_turn_stopped` event with the message content, trimmed to one line; empty content sends nothing. A turn longer than `max_turn_s` is ended and sent. `vad_pre_roll_ms` is the audio kept from just before speech starts (Smart Turn's `pre_speech_ms`, and the STT's own pre-speech buffer if it has one; record which exist). In this task (and afterwards whenever `talk_over.enabled` is false) George's speech mutes the user, and the mute lasts until 250 ms after his last sound was handed to the device, because the helper reports "finished" before the sound has fully played: `hearing.SpeakingPlusTail(BaseUserMuteStrategy)` with `tail_ms = 250`, used in place of `AlwaysUserMuteStrategy`. Talk-over is Task 5.
 
 - [ ] **Step 1: Failing tests** `test_hearing.py`, with a fake STT that turns injected `VADUserStartedSpeakingFrame` / `TranscriptionFrame` / `VADUserStoppedSpeakingFrame` into a turn (fixed-silence strategy at 50 ms so tests are fast):
   - `test_a_finished_turn_is_sent_as_one_heard_line` (two transcription frames → one `heard` with both, single line).
@@ -195,7 +197,7 @@ Rule, active only when `talk_over.enabled`; otherwise Task 4's mute stays:
 - [ ] **Step 2: Failing tests** `test_hearing.py` (timings shortened by injecting a clock or small values, no sleeps longer than 100 ms):
   - `test_long_speech_over_george_dips_then_stops_him` (order of observed gain targets `0.3` → `0.0` → `1.0`; one `interrupted` with George's turn; the words spoken become one `heard`).
   - `test_a_cough_dips_and_recovers_and_stops_nothing` (targets `0.3` → `1.0`; no `interrupted`; no `heard`; George's queued sentences still play).
-  - `test_without_talk_over_enabled_nothing_dips` (the default on speakers).
+  - `test_without_talk_over_enabled_nothing_dips` (`mic_open_while_speaking = false`).
   - `test_speech_when_george_is_silent_starts_a_turn_at_once`.
   - `test_duck_off_still_interrupts`.
 - [ ] **Step 3:** Implement. **Step 4:** `--selftest-listen` gains a talk-over case on the null output: while a long sentence is being spoken, the synthetic phrase is fed in; exit 0 only if `interrupted` arrives and the phrase is heard.
@@ -210,7 +212,7 @@ Rule, active only when `talk_over.enabled`; otherwise Task 4's mute stays:
 - Produces, in the job summary: the SHA-256 of the four Whisper files and the archive size.
 
 - [ ] **Step 1:** The spec collects what the new parts need: `faster_whisper` (its `assets`), `ctranslate2` (DLLs), `av`, `tokenizers`, and Pipecat's data files `audio/vad/data/silero_vad.onnx` and `audio/turn/smart_turn/data/smart-turn-v3.2-cpu.onnx`.
-- [ ] **Step 2:** `helper.yml`: `uv sync --locked`; cache key `faster-whisper-small.en-v1` holding `config.json`, `model.bin`, `tokenizer.json`, `vocabulary.txt` from `https://huggingface.co/Systran/faster-whisper-small.en/resolve/main/`; the first run prints their SHA-256 to the summary; a step "Check the Whisper files against their pins" (same form as the Kokoro one) is added once Task 8 has the pins, and fails the job on a mismatch.
+- [ ] **Step 2:** `helper.yml`: `uv sync --locked`; cache key `faster-whisper-base.en-v1` holding `config.json`, `model.bin`, `tokenizer.json`, `vocabulary.txt` from `https://huggingface.co/Systran/faster-whisper-base.en/resolve/main/`; the first run prints their SHA-256 to the summary; a step "Check the Whisper files against their pins" (same form as the Kokoro one) is added once Task 8 has the pins, and fails the job on a mismatch.
 - [ ] **Step 3:** Run the frozen `--selftest-listen` with a 120 s limit; the smoke test sends `listen on`, checks no crash with the null input, and `listen off`.
 - [ ] **Step 4:** Push the branch; the "Voice helper" run must be green on both systems. Record archive size and the `heard_ms` and `first_sound_ms` numbers in the task report. Commit `ci(helper): freeze and self-test the listening helper`.
 
@@ -224,6 +226,7 @@ If the frozen program cannot load CTranslate2 or PyAV on the Windows runner, sto
 - Produces: `Effect::Think { turn: u64, utterance, screen_summary, history }`; `Event::BrainSpeech { turn, text }`, `Event::BrainAction { turn, action }`, `Event::BrainDone { turn }`, `Event::BrainFailed { turn }`. The coordinator numbers turns from 1 and ignores any brain event whose `turn` is not the current one.
 - Produces: `Event::Interrupted` (George was stopped by speech; sent by the app from the helper's `interrupted`): if the mode is `Thinking`, the current turn is abandoned (its number is retired, `reply_so_far` cleared, `Effect::StopSpeaking`), and the mode becomes `Listening` with the listen timer, so the words that follow are taken as the next request. In any other mode it only pushes `Effect::StopSpeaking`.
 - `Event::Utterance` and `Event::Typed` in `Thinking` stay ignored, as today, unless `Interrupted` came first.
+- Produces: `coordinator::is_own_voice(heard: &str, spoken: &str) -> bool` (pure): both are lower-cased and split into words with punctuation removed; true when `heard` has at least 2 words and at least 70% of its words occur in `spoken` in the same order (longest common subsequence of words ÷ words in `heard`). On `Interrupted` the coordinator keeps the abandoned turn's `reply_so_far` as `last_spoken`. The first `Event::Utterance` after an interruption that `is_own_voice(text, last_spoken)` is dropped: no `Think`, no `Heard` caption, `Effect::OwnVoiceDropped` (the app logs a count), and the mode goes to `FollowUp` with its timer. `Event::Typed` is never checked.
 
 - [ ] **Step 1: Failing tests** in `coordinator.rs`:
   - `a_late_piece_of_an_abandoned_turn_is_not_spoken` (Think 1, `Interrupted`, then `BrainSpeech{turn:1}` → no `Speak`).
@@ -233,9 +236,12 @@ If the frozen program cannot load CTranslate2 or PyAV on the Windows runner, sto
   - `an_interruption_with_no_words_returns_to_idle_after_the_listen_timeout`.
   - `interrupted_outside_thinking_only_stops_the_voice`.
   - `a_failure_of_an_abandoned_turn_says_nothing` (no "can't reach my brain" for turn 1).
+  - `is_own_voice` table: spoken `"The old keeper climbed the long stairs every evening to light the lamp."`; heard `"climbed the long stairs every evening"` → true; `"the long stairs every evening to light"` → true; `"keeper climbed the stares every evening"` (one misheard word of six) → true; `"stop"` → false (one word); `"what time is it in Lisbon"` → false; `"tell me about the lamp"` → false (2 of 5 in order); empty `spoken` → false.
+  - `georges_own_words_after_an_interruption_are_dropped_and_not_sent` (Think 1, speech pieces, `Interrupted`, `Utterance(<a stretch of the reply>)` → no `Think`, one `OwnVoiceDropped`, mode `FollowUp`).
+  - `a_real_request_after_an_interruption_is_still_taken` and `own_voice_is_only_checked_straight_after_an_interruption` (the same words as an ordinary later request are sent).
 - [ ] **Step 2:** In `runtime.rs`: `the_runtime_stamps_brain_events_with_the_turn_it_was_given`, and the four timeout tests still pass with turns.
-- [ ] **Step 3:** Implement; update every constructor of the changed variants. `cargo test -p jarvis-core -p jarvis-node`. The app crate compiles only in CI: list every line changed there in the report.
-- [ ] **Step 4:** Commit `feat(core): turn numbers; an interrupted reply is dropped`.
+- [ ] **Step 3:** Implement; update every constructor of the changed variants and every `match` on `Effect` or `Event`, the app crate's included, so the whole workspace still builds after this task (the app may handle `Effect::OwnVoiceDropped` with its log line already here). `cargo test -p jarvis-core -p jarvis-node`. The app crate compiles only in CI: list every line changed there in the report, then push for CI.
+- [ ] **Step 4:** Commit `feat(core): turn numbers; an interrupted reply is dropped; George's own words are never a request`.
 
 ### Task 8: The bridge learns to listen; who-listens rule; downloads
 
@@ -246,11 +252,11 @@ If the frozen program cannot load CTranslate2 or PyAV on the Windows runner, sto
 - Produces: `hearing::route(want_command: bool, want_wake: bool, helper_listens: bool) -> Hearing { ears_command: bool, ears_wake: bool, helper: bool }`:
   - `helper_listens` false → `{ ears_command: want_command, ears_wake: want_wake, helper: false }` (build 24 behaviour).
   - `helper_listens` true → `{ ears_command: false, ears_wake: want_wake, helper: want_command }`.
-- Produces: `voice_config`: new key `on_headphones: bool`, default `false` (25 keys); `VoiceConfig::helper_settings(&self, files: &HelperFiles) -> HelperSettings` filling protocol 2, with `talk_over.enabled = mic_open_while_speaking && on_headphones`. `echo_cancellation = true` gives no warning and has no effect until slice 3.
-- Produces: `install`: `HELPER_TAG = "voice-helper-v2"`, `HELPER_SHA256` (pinned in Task 10; until then a value that cannot match, so tests of the real `ensure` still refuse), `WHISPER_DIR = "faster-whisper-small.en"`, `WHISPER_FILES: &[CheckedFile]` (four files, pins from Task 6's run), `HelperFiles` gains `whisper: PathBuf`. Order: helper archive, Kokoro files, Whisper files; a failure at any step returns `Err` and nothing later is fetched.
+- Produces: `voice_config`: no new key (24 keys, unchanged); `VoiceConfig::helper_settings(&self, files: &HelperFiles) -> HelperSettings` filling protocol 2, with `talk_over.enabled = mic_open_while_speaking`. `echo_cancellation = true` gives no warning and has no effect until slice 3.
+- Produces: `install`: `HELPER_TAG = "voice-helper-v2"`, `HELPER_SHA256` (pinned in Task 10; until then a value that cannot match, so tests of the real `ensure` still refuse), `WHISPER_DIR = "faster-whisper-base.en"`, `WHISPER_FILES: &[CheckedFile]` (four files, pins from Task 6's run), `HelperFiles` gains `whisper: PathBuf`. Order: helper archive, Kokoro files, Whisper files; a failure at any step returns `Err` and nothing later is fetched.
 - `fake-helper` gains `--listens`, `--hear "<text>"` (after each `listen on`, sends `user_speaking on`, `heard`, `user_speaking off`) and `--interrupt-on-say` (answers each `say` with `speaking on`, `interrupted`, `speaking off`).
 
-- [ ] **Step 1: Failing tests:** `route` truth table (all 8 rows, named `never_both_never_neither`: for every row with `want_command`, exactly one of `ears_command`, `helper` is true); `listen_is_queued_even_when_say_is_at_its_cap`; `a_heard_line_reaches_the_callback`; `heard_text_is_never_logged` (run with a capturing subscriber at TRACE; the text is absent); `ready_without_listens_means_it_does_not_listen`; `the_recommended_block_still_loads_clean` (the existing test, unchanged) and `talk_over_needs_headphones` (default block → `talk_over.enabled` false; plus `on_headphones = true` → true; `mic_open_while_speaking = false` → false); install tests for the Whisper files (a tampered `model.bin` fails; the Kokoro files are not fetched again).
+- [ ] **Step 1: Failing tests:** `route` truth table (all 8 rows, named `never_both_never_neither`: for every row with `want_command`, exactly one of `ears_command`, `helper` is true); `listen_is_queued_even_when_say_is_at_its_cap`; `a_heard_line_reaches_the_callback`; `heard_text_is_never_logged` (run with a capturing subscriber at TRACE; the text is absent); `ready_without_listens_means_it_does_not_listen`; `the_recommended_block_still_loads_clean` (the existing test, unchanged) and `talk_over_follows_mic_open_while_speaking` (default block → `talk_over.enabled` true; `mic_open_while_speaking = false` → false); install tests for the Whisper files (a tampered `model.bin` fails; the Kokoro files are not fetched again).
 - [ ] **Step 2:** Implement. `cargo test -p jarvis-helper -p jarvis-fetch`, clippy `-D warnings`, fmt.
 - [ ] **Step 3:** Commit `feat(helper): listen, heard and interrupted on the bridge; who-listens rule; Whisper files`.
 
@@ -263,7 +269,7 @@ If the frozen program cannot load CTranslate2 or PyAV on the Windows runner, sto
 - Produces: one function `on_heard(text: String)` in `lib.rs` holding today's body of the ears' `on_text` closure (noise filter `jarvis_ears::is_noise`, spoken approvals, then `Event::Utterance`), called by both the ears and the helper's `Heard` event.
 - Produces: where `lib.rs` now calls `self.ears.set_listening(command); self.ears.set_wake(wake);`, it calls `hearing::route(command, wake, helper_listens)` and applies the three results: the ears as before, and `helper.listen(...)` through the supervisor's current voice.
 - Produces: `helper_listens` is true only while the slot holds a helper whose `ready` said `listens: true`. On every supervisor status change (helper ready, helper closed, fallback, retry) the route is applied again with the coordinator's current wants, so the ears take over the moment the helper is gone and hand back when one is ready.
-- Produces: `LinkEvent::Interrupted` → `Event::Interrupted`; `LinkEvent::UserSpeaking` is ignored in this slice.
+- Produces: `LinkEvent::Interrupted` → `Event::Interrupted`; `LinkEvent::UserSpeaking` is ignored in this slice. `Effect::OwnVoiceDropped` → one log line at info, `own_voice_dropped` with a running count for the session and no text.
 - Produces: the turn clock's `heard()` is called for helper-heard text exactly as for the ears.
 
 - [ ] **Step 1:** Implement. No new screen text. No log line carries text.
@@ -278,17 +284,18 @@ If the frozen program cannot load CTranslate2 or PyAV on the Windows runner, sto
 - [ ] **Step 3:** Failing test `the_helper_hash_is_pinned` updated to the new value; pin `HELPER_SHA256` from the run, checked against GitHub's asset digest and an independent download; run the real `install::ensure` end to end on the build machine.
 - [ ] **Step 4:** Design revision 3 (C-1 to C-3 and the turn numbers), ADR-015 addendum, `status.md`, `handoff.md`, review record. Merge `main` into the branch if it has moved.
 - [ ] **Step 5 (Manj):** merge the pull request; the installer builds.
-- [ ] **Step 6: Live check on Manj's PC**, fictional phrases only. Items 1 to 6 on speakers with default settings; 7 to 10 on headphones with `on_headphones = true`:
+- [ ] **Step 6: Live check on Manj's PC**, fictional phrases only. Default settings unless an item says otherwise:
   1. First start downloads the new helper and the speech model, then the status line goes away.
   2. "Hey Jarvis", then a request straight away: the first word is not lost, 10 times out of 10.
-  3. Ten ordinary requests: `speak_to_sound_ms` in the log is typically under 1 s and never above 2.5 s; no "unspoken piece" line.
+  3. Ten ordinary requests: `speak_to_sound_ms` in the log is typically under 1 s and never above 2.5 s; no "unspoken piece" line. Each request is heard correctly (count the mishearings: this is the check on `base.en`).
   4. A long pause in the middle of a request ("Tell me about ... the lighthouse"): he waits for the end.
   5. A spoken "yes" to an approval and a spoken "stop" both work.
-  6. While George speaks on speakers, talk and clap: he neither stops nor reacts, and never interrupts himself during a two-minute reply with the TV on.
-  7. Ten talk-overs: he has stopped within about half a second each time, and the interrupting words come through as the next request in at least 9.
-  8. A cough and an "mm-hm": he dips and comes back.
-  9. End `jarvis-voice-helper.exe` while he is listening: the next spoken request is still heard (the app's ears took over), and the screen says "Voice helper unavailable. Using my built-in voice." after the second time.
-  10. The log has none of the phrases spoken or heard.
+  6. On headphones, ten talk-overs: he has stopped within about half a second each time, and the interrupting words come through as the next request in at least 9.
+  7. On headphones, a cough and an "mm-hm": he dips and comes back.
+  8. On speakers with the TV on, a two-minute reply: count how many times he stops himself. Each time, his own words are **not** answered (the log shows `own_voice_dropped`, and no new reply starts). This count is the baseline for slice 3.
+  9. On speakers with `mic_open_while_speaking = false`: talk and clap while he speaks; he neither stops nor reacts.
+  10. End `jarvis-voice-helper.exe` while he is listening: the next spoken request is still heard (the app's ears took over), and the screen says "Voice helper unavailable. Using my built-in voice." after the second time.
+  11. The log has none of the phrases spoken or heard.
 
 ---
 
