@@ -1,4 +1,5 @@
-"""Pipecat pipeline that speaks text with the Kokoro voice through the local sound output."""
+"""Pipecat pipeline that speaks text with the Kokoro voice through the local sound output, and,
+when listening is enabled, hears through the microphone first (see hearing.py)."""
 
 import asyncio
 import sys
@@ -23,10 +24,18 @@ from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.workers.runner import WorkerRunner
 
-from jarvis_voice_helper.protocol import ModelMissing, NoOutputDevice, Settings
+from jarvis_voice_helper.protocol import (
+    ModelMissing,
+    NoInputDevice,
+    NoOutputDevice,
+    Settings,
+)
 from jarvis_voice_helper.text import speakable, split_first_chunk
 
 OnSpeaking = Callable[[bool, int], None]
+OnHeard = Callable[[str], None]
+OnUserSpeaking = Callable[[bool], None]
+InputFactory = Callable[[Settings, Any], FrameProcessor]  # (settings, TransportParams)
 
 SAMPLE_RATE = 24000  # Kokoro's native rate
 MIN_SPEED, MAX_SPEED = 0.5, 2.0  # the range Kokoro accepts
@@ -104,12 +113,27 @@ def build_pipeline(
     sink: FrameProcessor,
     reporter: Reporter | None = None,
     watch: SilenceWatch | None = None,
+    hearing: Any = None,
+    source: FrameProcessor | None = None,
 ) -> PipelineWorker:
-    """Build the speaking pipeline: reporter, the TTS service, the silence watch, the output."""
+    """Build the speaking pipeline: reporter, the TTS service, the silence watch, the output.
+
+    With `hearing` (hearing.HearingParts) and `source` (the input transport) the ears come first:
+    input, recogniser, user aggregator, bridge, then the speaking pipeline as above.
+    """
     reporter = reporter or Reporter(lambda _on, _turn: None)
+    processors = [reporter, tts, watch or SilenceWatch(), sink]
+    params = PipelineParams(audio_out_sample_rate=SAMPLE_RATE)
+    if hearing is not None and source is not None:
+        from jarvis_voice_helper.hearing import SAMPLE_RATE as HEARING_RATE
+
+        processors = [source, *hearing.processors, *processors]
+        params = PipelineParams(
+            audio_in_sample_rate=HEARING_RATE, audio_out_sample_rate=SAMPLE_RATE
+        )
     worker = PipelineWorker(
-        Pipeline([reporter, tts, watch or SilenceWatch(), sink]),
-        params=PipelineParams(audio_out_sample_rate=SAMPLE_RATE),
+        Pipeline(processors),
+        params=params,
         enable_rtvi=False,
         enable_turn_tracking=False,
         idle_timeout_secs=None,
@@ -199,6 +223,44 @@ def null_output(settings: Settings) -> FrameProcessor:
     return NullOutputTransport()
 
 
+def local_input(settings: Settings, params: Any) -> FrameProcessor:
+    """The microphone, opened once here and kept open. PyAudio is imported here."""
+    from jarvis_voice_helper.hearing import SAMPLE_RATE as HEARING_RATE
+
+    device = settings.listen.input_device
+    try:
+        import pyaudio
+
+        audio = pyaudio.PyAudio()
+        try:
+            probe = audio.open(
+                format=getattr(pyaudio, "paInt16", 8),
+                channels=1,
+                rate=HEARING_RATE,
+                input=True,
+                input_device_index=device,
+            )
+            probe.close()
+        finally:
+            terminate = getattr(audio, "terminate", None)
+            if terminate:
+                terminate()
+        from pipecat.transports.local.audio import LocalAudioTransport, LocalAudioTransportParams
+
+        return LocalAudioTransport(
+            LocalAudioTransportParams(**params.model_dump(), input_device_index=device)
+        ).input()
+    except Exception as exc:
+        raise NoInputDevice(f"cannot open the microphone ({type(exc).__name__})") from exc
+
+
+def null_input(settings: Settings, params: Any) -> FrameProcessor:
+    """Diagnostic input (`--input null`): a microphone that never produces sound."""
+    from jarvis_voice_helper.hearing import PcmInput
+
+    return PcmInput(params)
+
+
 async def _reap(task: asyncio.Task[None]) -> None:
     """Cancel a runner task and retrieve its outcome so asyncio never reports it as lost."""
     task.cancel()
@@ -214,8 +276,14 @@ class PipecatSpeaker:
         self,
         on_speaking: OnSpeaking,
         *,
+        on_heard: OnHeard | None = None,
+        on_user_speaking: OnUserSpeaking | None = None,
         tts_factory: Callable[[Settings], FrameProcessor] = kokoro_tts,
         sink_factory: Callable[[Settings], FrameProcessor] = local_output,
+        input_factory: InputFactory = local_input,
+        stt_factory: Callable | None = None,  # hearing's defaults (Whisper, Silero, Smart Turn)
+        vad_factory: Callable | None = None,
+        turn_analyzer_factory: Callable | None = None,
         first_chunk_max_words: int | None = None,  # None: take it from the hello settings
     ):
         self._given_first_chunk_max_words = first_chunk_max_words
@@ -227,16 +295,50 @@ class PipecatSpeaker:
         self._watch = SilenceWatch()
         self._tts_factory = tts_factory
         self._sink_factory = sink_factory
+        self._input_factory = input_factory
+        self._on_heard = on_heard or (lambda _text: None)
+        self._on_user_speaking = on_user_speaking or (lambda _on: None)
+        self._hearing_factories = {
+            name: f
+            for name, f in (
+                ("stt_factory", stt_factory),
+                ("vad_factory", vad_factory),
+                ("turn_analyzer_factory", turn_analyzer_factory),
+            )
+            if f is not None
+        }
+        self._hearing: Any = None  # hearing.HearingParts while the helper listens
+        self.input_problem: str | None = None  # why it does not listen, when it was asked to
         self._worker: PipelineWorker | None = None
         self._runner_task: asyncio.Task[None] | None = None
         self._closing = False
 
+    @property
+    def listens(self) -> bool:
+        """True once started with listening enabled, the microphone open and the model loaded."""
+        return self._hearing is not None and self._worker is not None
+
     async def start(self, settings: Settings) -> None:
         if self._given_first_chunk_max_words is None:
             self._first_chunk_max_words = settings.first_chunk_max_words
+        hearing = None
+        if settings.listen.enabled:
+            from jarvis_voice_helper import hearing as ears
+
+            # Whisper first: a missing model fails before any audio device is opened.
+            hearing = ears.build_input(
+                settings, self._on_heard, self._on_user_speaking, **self._hearing_factories
+            )
         tts = self._tts_factory(settings)
         sink = self._sink_factory(settings)
-        worker = build_pipeline(tts, sink, self._reporter, self._watch)
+        source = None
+        if hearing is not None:
+            try:
+                source = self._input_factory(settings, hearing.input_params)
+            except NoInputDevice as exc:
+                self.input_problem = str(exc)
+                hearing = None
+        worker = build_pipeline(tts, sink, self._reporter, self._watch, hearing, source)
         started = asyncio.Event()
 
         @worker.event_handler("on_pipeline_started")
@@ -259,6 +361,21 @@ class PipecatSpeaker:
             await _reap(runner_task)
             raise RuntimeError("speech pipeline did not start")
         self._worker, self._runner_task = worker, runner_task
+        self._hearing = hearing
+
+    async def listen(self, on: bool) -> None:
+        """Let microphone audio in, or shut it out. Ignored if the helper does not listen."""
+        if self._hearing is not None and self._worker is not None:
+            await self._hearing.listen(on)
+
+    async def _queue(self, frame: Frame) -> None:
+        """Hand a frame to the voice. While listening, frames enter at the reporter, after the
+        hearing half: the user aggregator would swallow an InterruptionFrame while the user is
+        muted (George speaking), and `say` frames must not queue behind the hearing processors."""
+        if self._hearing is not None:
+            await self._reporter.queue_frame(frame)
+        elif self._worker is not None:
+            await self._worker.queue_frame(frame)
 
     async def wait_failure(self) -> str:
         """Return the reason (an exception class name, never text) once the pipeline has ended
@@ -287,17 +404,19 @@ class PipecatSpeaker:
         # is made and played without waiting for the rest.
         for piece in pieces:
             self._watch.sent(piece)
-            await self._worker.queue_frame(TTSSpeakFrame(piece))
+            await self._queue(TTSSpeakFrame(piece))
 
     async def stop(self) -> None:
         self._turn_started = None  # the next say is the first of its turn again
         if self._worker is not None:
             self._watch.forget()
-            await self._worker.queue_frame(InterruptionFrame())
+            await self._queue(InterruptionFrame())
 
     async def close(self) -> None:
         worker, task = self._worker, self._runner_task
         self._closing = True
+        if self._hearing is not None:
+            self._hearing.closing = True  # whatever the shutdown flushes is not sent
         self._worker = self._runner_task = None
         if worker is None or task is None:
             return

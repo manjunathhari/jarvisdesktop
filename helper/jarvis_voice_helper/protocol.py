@@ -11,6 +11,8 @@ HELPER_VERSION = "1.0.0"
 BAD_HELLO = "bad_hello"
 MODEL_MISSING = "model_missing"
 NO_OUTPUT_DEVICE = "no_output_device"
+NO_INPUT_DEVICE = "no_input_device"
+WHISPER_MISSING = "whisper_missing"
 INTERNAL = "internal"
 
 DEFAULT_FIRST_CHUNK_MAX_WORDS = 12
@@ -24,9 +26,17 @@ class ModelMissing(Exception):
     """The speech model or voices file is missing (exit code 4)."""
 
 
+class WhisperMissing(Exception):
+    """The speech recognition model is missing or cannot be loaded (exit code 3)."""
+
+
+class NoInputDevice(Exception):
+    """No usable microphone: the helper speaks but does not listen (`ready.listens` false)."""
+
+
 @dataclass(frozen=True)
 class ListenSettings:
-    """`hello.settings.listen`. Parsed and range-checked; nothing uses it before Task 4."""
+    """`hello.settings.listen`, parsed and range-checked."""
 
     enabled: bool = False
     whisper_path: str | None = None

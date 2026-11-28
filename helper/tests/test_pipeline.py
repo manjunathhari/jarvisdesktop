@@ -418,7 +418,7 @@ async def test_runner_dying_after_ready_makes_the_loop_report_and_return_1():
             await holder[0]._worker.cancel()  # Pipecat ends the pipeline under the helper
             await asyncio.Event().wait()
 
-    def factory(on_speaking):
+    def factory(on_speaking, **_hearing):
         holder.append(
             PipecatSpeaker(
                 on_speaking,
