@@ -132,8 +132,56 @@ def test_joining_the_parts_with_one_space_gives_back_the_text():
     assert rest and f"{first} {rest}" == text
 
 
-def test_a_smaller_limit_moves_the_cut_earlier():
-    assert split_first_chunk(KEEPER, 5) == (
-        "The old keeper,",
-        "a patient man called Odo, climbed the long stairs every evening to light the lamp.",
+def test_a_smaller_limit_moves_the_cut_earlier_or_stops_it_when_the_rest_is_too_long():
+    assert split_first_chunk(KEEPER, 8) == (
+        "The old keeper, a patient man called Odo,",
+        "climbed the long stairs every evening to light the lamp.",
     )
+    # The only mark within 7 words is the one after word 3, leaving 15 words: more than 4 times 3.
+    assert split_first_chunk(KEEPER, 7) == (KEEPER, "")
+
+
+def test_one_early_mark_and_a_long_remainder_is_not_split():
+    text = (
+        "Odo the keeper, who had climbed those long stairs every single evening for forty years "
+        "without once missing a night, lit the lamp."
+    )
+    assert split_first_chunk(text, 12) == (text, "")  # 3 words, then 20: too long to cover
+
+
+def test_a_one_word_tail_is_avoided():
+    text = (
+        "First, second, third, fourth, fifth, sixth, seventh, eighth, ninth, tenth, eleventh, "
+        "twelfth, thirteenth."
+    )
+    assert split_first_chunk(text, 12) == (
+        "First, second, third, fourth, fifth, sixth, seventh, eighth, ninth, tenth, eleventh,",
+        "twelfth, thirteenth.",
+    )
+
+
+def test_the_last_mark_failing_only_the_two_word_rest_leaves_the_one_before_it():
+    text = "The old keeper, a patient man called Odo, climbed stairs often and, lit."
+    # the mark after word 12 leaves a one-word rest; the one after word 8 leaves five words
+    assert split_first_chunk(text, 12) == (
+        "The old keeper, a patient man called Odo,",
+        "climbed stairs often and, lit.",
+    )
+
+
+def test_when_every_mark_fails_the_ratio_there_is_no_split():
+    text = (
+        "Odo, the keeper, who had climbed those long stairs every single evening for forty years "
+        "without once missing a night, lit the lamp."
+    )
+    assert split_first_chunk(text, 12) == (text, "")  # "Odo," is one word; "keeper," 3 then 21
+
+
+def test_only_the_first_sentence_counts_for_the_ratio():
+    text = (
+        "The old keeper, a patient man called Odo, climbed the stairs again and rested. "
+        + "Then he rested some more. " * 20
+    ).strip()
+    first, rest = split_first_chunk(text, 12)  # 8 words, then 6 in the sentence; 100 after it
+    assert first == "The old keeper, a patient man called Odo,"
+    assert rest.startswith("climbed the stairs again and rested. Then he rested some more.")

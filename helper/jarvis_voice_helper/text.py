@@ -22,6 +22,10 @@ SENTENCE_MARKS = ".!?"
 CLOSERS = "\"'\u201d\u2019)]\u00bb"  # closing quotes and brackets
 OPENERS = "(['\"\u201c\u2018"
 MIN_FIRST_WORDS = 3
+MIN_REST_WORDS = 2  # no one-word tail: a lone word after the cut would sound stranded
+# Playing the first part must cover making the rest (the voice makes the second piece while the
+# first one plays), so the rest of the first sentence may be at most this many times as long.
+MAX_REST_RATIO = 4
 
 
 def _ends_sentence(word: str) -> bool:
@@ -45,8 +49,11 @@ def split_first_chunk(text: str, max_words: int) -> tuple[str, str]:
 
     Returns `(first, rest)`; `rest` is empty when there is no split. Kokoro makes a whole piece
     before any sound plays, so a long first sentence delays the first sound. If the first
-    sentence has more than `max_words` words, cut after the last clause mark (`,` `;` `:` em dash,
-    en dash) that ends one of its first `max_words` words and leaves at least 3 words before it.
+    sentence has more than `max_words` words, cut after a clause mark (`,` `;` `:` em dash,
+    en dash) that ends one of its first `max_words` words. A mark qualifies when the first part
+    has at least 3 words, the rest of that sentence has at least 2 words and at most
+    MAX_REST_RATIO times as many words as the first part. The last qualifying mark is used; none
+    qualifying means no split. Text after the first sentence goes with `rest` and does not count.
     Words are whitespace-separated, so a mark inside `1,200` or `10:30`, or one with no space
     after it, is not a clause mark. Leading whitespace is ignored; on a split both parts are
     trimmed and `first + " " + rest` is the text with only that one join changed. With no
@@ -63,7 +70,13 @@ def split_first_chunk(text: str, max_words: int) -> tuple[str, str]:
     if sentence_words <= max_words:
         return text, ""
     for index in range(max_words - 1, MIN_FIRST_WORDS - 2, -1):
-        if words[index].group().rstrip(CLOSERS).endswith(tuple(CLAUSE_MARKS)):
+        first_words = index + 1
+        rest_words = sentence_words - first_words
+        if (
+            words[index].group().rstrip(CLOSERS).endswith(tuple(CLAUSE_MARKS))
+            and rest_words >= MIN_REST_WORDS
+            and rest_words <= MAX_REST_RATIO * first_words
+        ):
             end = words[index].end()
             return text[:end].strip(), text[end:].strip()
     return text, ""

@@ -28,14 +28,14 @@ class FakeTTS(TTSService):
     Sentence n uses the level LEVELS[n], so the order is visible in the audio.
     """
 
-    def __init__(self, seconds=0.5, scale=1.0, silent_word=None):
+    def __init__(self, seconds=0.5, scale=1.0, silent_word=None, stop_timeout=0.3):
         self.silent_word = silent_word
         self.seconds = seconds
         self.scale = scale
         super().__init__(
             push_start_frame=True,
             push_stop_frames=True,
-            stop_frame_timeout_s=0.3,
+            stop_frame_timeout_s=stop_timeout,
             settings=TTSSettings(model=None, voice="fake", language=None),
         )
         self.sentences = []
@@ -553,7 +553,9 @@ class RecordingTTS(FakeTTS):
     """A FakeTTS that records each piece it is handed (one `run_tts` call per piece)."""
 
     def __init__(self, hold_after_first=0.0, **kwargs):
-        super().__init__(**kwargs)
+        # Pipecat ends a context that has made no sound for `stop_frame_timeout_s`, so a piece
+        # held back this long must be given a timeout that outlasts the hold.
+        super().__init__(stop_timeout=hold_after_first + 1.0, **kwargs)
         self.pieces = []
         self.hold_after_first = hold_after_first
 
@@ -566,13 +568,14 @@ class RecordingTTS(FakeTTS):
 
 
 async def start_recording_speaker(events, **kwargs):
-    tts = RecordingTTS(seconds=0.2, **{k: v for k, v in kwargs.items() if k == "hold_after_first"})
+    tts_args = {k: v for k, v in kwargs.items() if k in ("hold_after_first", "silent_word")}
+    tts = RecordingTTS(seconds=0.2, **tts_args)
     sink = CollectingSink()
     speaker = PipecatSpeaker(
         lambda on, turn: events.append((on, turn)),
         tts_factory=lambda _settings: tts,
         sink_factory=lambda _settings: sink,
-        **{k: v for k, v in kwargs.items() if k != "hold_after_first"},
+        **{k: v for k, v in kwargs.items() if k not in tts_args},
     )
     await speaker.start(SETTINGS)
     return speaker, tts, sink
@@ -638,9 +641,105 @@ async def test_the_first_piece_plays_without_waiting_for_the_second():
     await wait_for(lambda: sink.chunks)
     first_sound = sink.chunks[0][0] - begin
     await wait_for(lambda: (False, 1) in events)
+    await asyncio.sleep(1.0)  # the end of the turn: nothing more may follow the off
     await speaker.close()
     assert first_sound < 1.0  # the second piece is held 1.5 s; the first did not wait for it
     assert [e[:2] for e in events] == [(True, 1), (False, 1)]
+    assert sink.levels() == [LEVELS[0], LEVELS[1]]
+
+
+async def test_a_split_say_gives_one_on_and_one_off():
+    events = []
+    speaker, _, sink = await start_recording_speaker(events, hold_after_first=1.5)
+    await speaker.say(1, LONG_FIRST)
+    await wait_for(lambda: sink.chunks)
+    await wait_for(lambda: (False, 1) in events)
+    off_after = time.monotonic() - sink.chunks[0][0]
+    await asyncio.sleep(1.0)  # the end of the turn
+    await speaker.close()
+    assert events == [(True, 1), (False, 1)]  # an off would otherwise show at about 0.6 s
+    assert off_after > 1.5  # the off came after the second piece, which was held 1.5 s
+    assert sink.levels() == [LEVELS[0], LEVELS[1]]
+
+
+async def test_two_separate_says_keep_their_existing_events():
+    # Between separate says of one turn the voice goes quiet while the next one is made, so the
+    # app sees on, off, on, off. That is today's behaviour and is not changed by the split.
+    events = []
+    speaker, _, sink = await start_recording_speaker(events, hold_after_first=1.5)
+    await speaker.say(1, "A short one.")
+    await speaker.say(1, "Another short one.")  # held 1.5 s by the fake voice
+    await wait_for(lambda: events.count((False, 1)) == 2)
+    await asyncio.sleep(0.5)
+    await speaker.close()
+    assert events == [(True, 1), (False, 1), (True, 1), (False, 1)]
+    assert sink.levels() == [LEVELS[0], LEVELS[1]]
+
+
+async def test_the_off_is_still_sent_when_the_second_piece_is_silent():
+    events = []
+    speaker, _, sink = await start_recording_speaker(
+        events, hold_after_first=1.0, silent_word="stairs"
+    )
+    await speaker.say(1, LONG_FIRST)  # piece 2 holds "stairs": the fake voice makes no sound of it
+    await wait_for(lambda: (False, 1) in events, timeout=6.0)
+    await asyncio.sleep(1.0)
+    await speaker.close()
+    assert events == [(True, 1), (False, 1)]
+    assert sink.levels() == [LEVELS[0]]
+
+
+async def test_stop_between_the_two_pieces_sends_off_and_plays_nothing_more():
+    events = []
+    speaker, _, sink = await start_recording_speaker(events, hold_after_first=2.0)
+    await speaker.say(1, LONG_FIRST)
+    await wait_for(lambda: sink.chunks)
+    await asyncio.sleep(1.0)  # piece 1 has played; its off is being held for piece 2
+    assert events == [(True, 1)]
+    await speaker.stop()
+    await wait_for(lambda: (False, 1) in events, timeout=1.0)
+    played = len(sink.chunks)
+    await asyncio.sleep(2.5)  # long enough for the held piece to have been heard
+    await speaker.close()
+    assert events == [(True, 1), (False, 1)]
+    assert len(sink.chunks) == played
+    assert sink.levels() == [LEVELS[0]]
+
+
+async def test_stop_during_the_first_piece_sends_off_once():
+    events = []
+    speaker, _, sink = await start_recording_speaker(events, hold_after_first=1.0)
+    await speaker.say(1, LONG_FIRST)
+    await wait_for(lambda: (True, 1) in events)
+    await speaker.stop()
+    await wait_for(lambda: (False, 1) in events, timeout=2.0)
+    await asyncio.sleep(2.0)
+    await speaker.close()
+    assert events == [(True, 1), (False, 1)]
+    assert sink.levels() == [LEVELS[0]]
+
+
+async def test_closing_while_the_off_is_held_still_sends_it():
+    events = []
+    speaker, _, sink = await start_recording_speaker(events, hold_after_first=3.0)
+    await speaker.say(1, LONG_FIRST)
+    await wait_for(lambda: sink.chunks)
+    await asyncio.sleep(1.0)
+    assert events == [(True, 1)]
+    await speaker.close()
+    assert events == [(True, 1), (False, 1)]
+
+
+async def test_an_unsplit_say_is_unchanged():
+    events = []
+    speaker, tts, sink = await start_recording_speaker(events)
+    await speaker.say(1, "A short one.")
+    await wait_for(lambda: (False, 1) in events)
+    await asyncio.sleep(0.8)
+    await speaker.close()
+    assert tts.pieces == ["A short one."]
+    assert events == [(True, 1), (False, 1)]
+    assert sink.levels() == [LEVELS[0]]
 
 
 async def test_two_pieces_from_one_say_are_two_entries_in_the_silence_watch():
