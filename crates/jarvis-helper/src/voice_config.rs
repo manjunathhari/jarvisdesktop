@@ -344,8 +344,10 @@ impl VoiceConfig {
     /// - voice and Kokoro paths: `HELPER_VOICE`, `files.model`, `files.voices`; `output_device`
     ///   and `listen.input_device` are the system defaults (`None`).
     /// - `tts_speed` and `first_chunk_max_words` come straight from the file.
-    /// - `listen`: always on (`enabled: true`), `whisper_path` is `files.whisper`, `smart_turn`
-    ///   and the `vad_*`, `end_of_turn_silence_ms` and `max_turn_s` keys come from the file.
+    /// - `listen`: on (`enabled: true`) whenever the Whisper files are installed, with
+    ///   `whisper_path` set to `files.whisper`; `smart_turn` and the `vad_*`,
+    ///   `end_of_turn_silence_ms` and `max_turn_s` keys come from the file. `None` when
+    ///   `files.whisper` is `None`: the helper then speaks and does not listen.
     /// - `talk_over`: the `duck_*`, `barge_in_after_ms`, `stop_fade_ms` and `resume_*` keys come
     ///   from the file; it is enabled when `mic_open_while_speaking` is.
     ///
@@ -358,9 +360,9 @@ impl VoiceConfig {
             voices_path: files.voices.to_string_lossy().into_owned(),
             output_device: None,
             first_chunk_max_words: self.first_chunk_max_words,
-            listen: Some(ListenSettings {
+            listen: files.whisper.as_ref().map(|whisper| ListenSettings {
                 enabled: true,
-                whisper_path: files.whisper.to_string_lossy().into_owned(),
+                whisper_path: whisper.to_string_lossy().into_owned(),
                 input_device: None,
                 vad_threshold: self.vad_threshold,
                 vad_min_speech_ms: self.vad_min_speech_ms,
@@ -783,8 +785,26 @@ ignore_noise_min_words   = 2"##,
             exe: "/m/helper.exe".into(),
             model: "/m/kokoro-v1.0.onnx".into(),
             voices: "/m/voices-v1.0.bin".into(),
-            whisper: "/m/whisper".into(),
+            whisper: Some("/m/whisper".into()),
         }
+    }
+
+    #[test]
+    fn without_the_whisper_files_the_helper_is_not_asked_to_listen() {
+        let without = HelperFiles {
+            whisper: None,
+            ..files()
+        };
+        let (cfg, warnings) = load_text("mic_open_while_speaking = true\nduck_volume = 0.5\n");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let s = cfg.helper_settings(&without);
+        assert_eq!(s.listen, None);
+        // the rest is filled as usual
+        assert_eq!(s.model_path, "/m/kokoro-v1.0.onnx");
+        assert_eq!(s.voices_path, "/m/voices-v1.0.bin");
+        assert!(s.talk_over.enabled);
+        assert_eq!(s.talk_over.duck_volume, 0.5);
+        assert_eq!(s.talk_over, cfg.helper_settings(&files()).talk_over);
     }
 
     #[test]

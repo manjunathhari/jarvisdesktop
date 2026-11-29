@@ -81,15 +81,19 @@ pub struct HelperFiles {
     pub exe: PathBuf,
     pub model: PathBuf,
     pub voices: PathBuf,
-    /// The folder holding the Whisper files.
-    pub whisper: PathBuf,
+    /// The folder holding the Whisper files; `None` when they could not be fetched or verified
+    /// this time (the helper then speaks but does not listen, and the app's ears do).
+    pub whisper: Option<PathBuf>,
 }
 
 /// Install the helper (verified against [`HELPER_SHA256`]), the Kokoro files and the Whisper
-/// files (each verified against its pin) into `models_dir`, in that order; the first failure
-/// returns `Err` and nothing after it is fetched. `percent` reports whichever download is
-/// running, so it goes 0-100 once for each of the three (the helper, the Kokoro files, the
-/// Whisper files); a download that is already installed reports nothing.
+/// files (each verified against its pin) into `models_dir`, in that order. The helper and the
+/// Kokoro files are required: the first of them that fails returns `Err` and nothing after it
+/// is fetched. The Whisper files are not: if they fail, one warning is logged and the result
+/// has `whisper: None` (the folder keeps only verified files and no completeness marker, so it
+/// is never taken for complete); every later call tries them again. `percent` reports
+/// whichever download is running, so it goes 0-100 once for each of the three (the helper, the
+/// Kokoro files, the Whisper files); a download that is already installed reports nothing.
 pub async fn ensure(
     models_dir: &Path,
     dl: &dyn Download,
@@ -138,7 +142,19 @@ async fn ensure_inner(
     )
     .await?;
     let voice_dir = ensure_files_checked(models_dir, KOKORO_V1_DIR, kokoro, dl, percent).await?;
-    let whisper_dir = ensure_files_checked(models_dir, WHISPER_DIR, whisper, dl, percent).await?;
+    let whisper_dir =
+        match ensure_files_checked(models_dir, WHISPER_DIR, whisper, dl, percent).await {
+            Ok(dir) => Some(dir),
+            Err(e) => {
+                // The folder's name only: never the path, which holds the user's name.
+                tracing::warn!(
+                    folder = WHISPER_DIR,
+                    error = %e,
+                    "the speech-recognition files are unavailable; the voice helper will not listen"
+                );
+                None
+            }
+        };
     Ok(HelperFiles {
         exe: helper_dir.join(HELPER_EXE),
         model: voice_dir.join(KOKORO_MODEL),
@@ -153,6 +169,7 @@ mod tests {
     use async_trait::async_trait;
     use jarvis_fetch::Progress;
     use sha2::{Digest, Sha256};
+    use std::sync::atomic::Ordering;
     use std::sync::Mutex;
 
     fn helper_archive() -> Vec<u8> {
@@ -253,9 +270,10 @@ mod tests {
         .unwrap();
         assert!(first.exe.is_file() && first.exe.ends_with(HELPER_EXE));
         assert!(first.model.is_file() && first.voices.is_file());
-        assert!(first.whisper.ends_with(WHISPER_DIR));
+        let whisper = first.whisper.clone().expect("the Whisper files");
+        assert!(whisper.ends_with(WHISPER_DIR));
         for f in WHISPER_FILES {
-            assert!(first.whisper.join(f.name).is_file(), "{}", f.name);
+            assert!(whisper.join(f.name).is_file(), "{}", f.name);
         }
         assert_eq!(
             dl.requests().len(),
@@ -455,24 +473,26 @@ mod tests {
         let fetched: Vec<_> = dl.requests().split_off(before);
         let want: Vec<_> = WHISPER_FILES.iter().map(|f| f.url.to_string()).collect();
         assert_eq!(fetched, want, "only the four Whisper files, in order");
-        assert!(files.whisper.join("model.bin").is_file());
+        assert!(files.whisper.unwrap().join("model.bin").is_file());
     }
 
     #[tokio::test]
-    async fn a_tampered_whisper_model_fails_and_the_kokoro_files_are_not_fetched_again() {
+    async fn a_tampered_whisper_model_leaves_the_voice_installed_without_whisper() {
         let tmp = tempfile::tempdir().unwrap();
         let dl = Fake::new();
         let hash = hex(&dl.archive);
         let mut whisper = fake_whisper();
         // model.bin's pin is for different bytes than the fake serves
         whisper[1].sha256 = Box::leak(hex(b"something else").into_boxed_str());
-        let err = ensure_inner(tmp.path(), &dl, &|_| {}, &hash, &fake_kokoro(), &whisper)
+        let files = ensure_inner(tmp.path(), &dl, &|_| {}, &hash, &fake_kokoro(), &whisper)
             .await
-            .unwrap_err();
+            .expect("the helper and Kokoro are enough to speak");
         assert_eq!(
-            err,
-            format!("the {WHISPER_DIR} download failed its integrity check")
+            files.whisper, None,
+            "no Whisper: the helper will not listen"
         );
+        assert!(files.exe.is_file() && files.exe.ends_with(HELPER_EXE));
+        assert!(files.model.is_file() && files.voices.is_file());
         assert!(!tmp.path().join(WHISPER_DIR).join(".complete").exists());
         assert!(!tmp.path().join(WHISPER_DIR).join("model.bin").exists());
         assert!(
@@ -482,7 +502,7 @@ mod tests {
 
         // a second try with honest pins: the helper and the Kokoro files are not fetched again
         let before = dl.requests().len();
-        ensure_inner(
+        let files = ensure_inner(
             tmp.path(),
             &dl,
             &|_| {},
@@ -492,6 +512,7 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(files.whisper, Some(tmp.path().join(WHISPER_DIR)));
         let again = dl.requests().split_off(before);
         assert!(!again.contains(&HELPER_URL.to_string()));
         assert!(again
@@ -501,6 +522,76 @@ mod tests {
             !again.contains(&WHISPER_FILES[0].url.to_string()),
             "config.json passed its check last time and is kept"
         );
+    }
+
+    /// Serves everything as `Fake` does, except that the Whisper downloads fail while `broken`.
+    struct NoWhisper {
+        inner: Fake,
+        broken: std::sync::atomic::AtomicBool,
+    }
+    #[async_trait]
+    impl Download for NoWhisper {
+        async fn download(
+            &self,
+            url: &str,
+            dest: &Path,
+            progress: Progress<'_>,
+        ) -> Result<(), String> {
+            if url.contains("huggingface.co") && self.broken.load(Ordering::SeqCst) {
+                self.inner.requested.lock().unwrap().push(url.to_string());
+                return Err("download failed: HTTP 503".into());
+            }
+            self.inner.download(url, dest, progress).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_whisper_download_that_fails_is_tried_again_on_the_next_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dl = NoWhisper {
+            inner: Fake::new(),
+            broken: std::sync::atomic::AtomicBool::new(true),
+        };
+        let hash = hex(&dl.inner.archive);
+        let files = ensure_inner(
+            tmp.path(),
+            &dl,
+            &|_| {},
+            &hash,
+            &fake_kokoro(),
+            &fake_whisper(),
+        )
+        .await
+        .expect("Ok without Whisper");
+        assert_eq!(files.whisper, None);
+        assert!(files.exe.is_file() && files.model.is_file() && files.voices.is_file());
+        assert!(!tmp.path().join(WHISPER_DIR).join(".complete").exists());
+        for f in WHISPER_FILES {
+            assert!(
+                !tmp.path().join(WHISPER_DIR).join(f.name).exists(),
+                "{}",
+                f.name
+            );
+        }
+
+        // the network is back: the next run fetches the Whisper files, and only those
+        dl.broken.store(false, Ordering::SeqCst);
+        let before = dl.inner.requests().len();
+        let files = ensure_inner(
+            tmp.path(),
+            &dl,
+            &|_| {},
+            &hash,
+            &fake_kokoro(),
+            &fake_whisper(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(files.whisper, Some(tmp.path().join(WHISPER_DIR)));
+        let fetched = dl.inner.requests().split_off(before);
+        let want: Vec<_> = WHISPER_FILES.iter().map(|f| f.url.to_string()).collect();
+        assert_eq!(fetched, want);
+        assert!(tmp.path().join(WHISPER_DIR).join(".complete").exists());
     }
 
     #[tokio::test]
