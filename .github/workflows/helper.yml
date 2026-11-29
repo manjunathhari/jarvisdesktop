@@ -39,7 +39,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y portaudio19-dev
       - name: Install
-        run: uv sync --extra audio
+        run: uv sync --locked --extra audio
       - name: Lint
         run: uv run ruff check
       - name: Format
@@ -60,9 +60,26 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install
-        run: uv sync --extra audio
+        run: uv sync --locked --extra audio
       - name: Freeze
         run: uv run pyinstaller jarvis-voice-helper.spec --noconfirm
+      - name: Check that the frozen program holds the listening model files
+        # Fails the BUILD, not the user's first run, if either of Pipecat's two model files
+        # (Silero speech detection, Smart Turn v3) did not get into dist/.
+        shell: bash
+        run: |
+          missing=0
+          for f in \
+            "dist/jarvis-voice-helper/_internal/pipecat/audio/vad/data/silero_vad.onnx" \
+            "dist/jarvis-voice-helper/_internal/pipecat/audio/turn/smart_turn/data/smart-turn-v3.2-cpu.onnx"; do
+            if [ -s "$f" ]; then
+              echo "present: $f ($(stat -c %s "$f") bytes)"
+            else
+              echo "MISSING: $f"
+              missing=1
+            fi
+          done
+          exit "$missing"
       - name: Cache Kokoro model files
         uses: actions/cache@v4
         with:
@@ -146,14 +163,36 @@ jobs:
             --model "$RUNNER_TEMP/kokoro/kokoro-v1.0.onnx" \
             --voices "$RUNNER_TEMP/kokoro/voices-v1.0.bin" \
             --require-audio-lib
+      - name: Self-test listening in the frozen program
+        # The same two cases as the from-source step above, run by the frozen exe: proves its
+        # bundle holds CTranslate2, PyAV, the tokenizer and Pipecat's model files. Needs no sound
+        # device. The numbers-only lines go to the job summary too (never what was heard).
+        shell: bash
+        run: |
+          set +e
+          timeout 360 dist/jarvis-voice-helper/jarvis-voice-helper.exe --selftest-listen \
+            --model "$RUNNER_TEMP/kokoro/kokoro-v1.0.onnx" \
+            --voices "$RUNNER_TEMP/kokoro/voices-v1.0.bin" \
+            --whisper "$RUNNER_TEMP/whisper" 2>&1 | tee "$RUNNER_TEMP/frozen-listen.txt"
+          code=${PIPESTATUS[0]}
+          {
+            echo "### Frozen listening self-test (exit $code)"
+            echo ""
+            echo '```'
+            grep '^selftest-listen:' "$RUNNER_TEMP/frozen-listen.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$code"
       - name: Smoke-test the frozen program's loop
-        # The real stdin/stdout loop with the real voice and a null audio output: catches native
-        # libraries that hang while the stdin reader is blocked.
+        # The real stdin/stdout loop with the real voice, a null audio output and, with --whisper,
+        # listening on a microphone that never makes a sound: catches native libraries that hang
+        # while the stdin reader is blocked.
         shell: bash
         run: |
           uv run python tests/smoke_loop.py --exe dist/jarvis-voice-helper/jarvis-voice-helper.exe \
             --model "$RUNNER_TEMP/kokoro/kokoro-v1.0.onnx" \
-            --voices "$RUNNER_TEMP/kokoro/voices-v1.0.bin"
+            --voices "$RUNNER_TEMP/kokoro/voices-v1.0.bin" \
+            --whisper "$RUNNER_TEMP/whisper"
       - name: Pack
         shell: bash
         run: |
