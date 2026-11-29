@@ -107,6 +107,12 @@ class Voice:
         if self._hold is _Hold.STOPPING and not self._sounding:
             self._hold = None  # silent already: no stop will follow; the next start settles
 
+    def cut(self) -> None:
+        """George is being stopped (the app's `stop`): for the rule he is silent from now on.
+        The gain's hold is left alone: only the output, once it has taken the interruption,
+        may let the gain go back up."""
+        self._cut = True
+
     def _settle(self, finish_fade: bool = True) -> None:
         """With no hold, the gain goes to 1.0 at once: always if it was heading lower, and if
         `finish_fade` also when a fade back up has not finished."""
@@ -130,6 +136,11 @@ class Voice:
         the interruption (raising it sooner could play the rest of a queued chunk out loud)."""
         self._hold = _Hold.STOPPING
         self._cut = True
+        if not self._sounding:
+            # Silent now (tail, or between pieces), so the fade cannot run: no sample passes
+            # through the gain. At 0 at once, a chunk that slips out before the interruption
+            # is silent.
+            self.gain.set_target(0.0, 0)
 
     def stay(self) -> None:
         """Keep the dip for the rest of this reply (resume_if_false_alarm off)."""
