@@ -328,12 +328,13 @@ async def test_the_mute_outlasts_george_by_the_tail():
         mute = rig.speaker._hearing.mute
         await wait_for(lambda: mute._stopped_at is not None, timeout=5)
         # Timed from the mute's own record of George's last sound, not from the Reporter event.
-        while time.monotonic() < mute._stopped_at + 0.1:
+        while time.monotonic() < mute._stopped_at + 0.05:
             await asyncio.sleep(0.005)
-        # 280 ms of sound from 100 ms after George: only its last 130 ms are after the 250 ms
+        # 280 ms of sound from 50 ms after George: only its last 80 ms are after the 250 ms
         # tail, less than the 8 x 32 ms VAD frames speech detection needs (a frame partly holding
         # sound counts, so a turn needs more than about 224 ms after the tail: the sound may start
-        # up to about 94 ms late). Without the tail all 280 ms count, and it would be a turn.
+        # up to about 194 ms after George; under a 15.6 ms timer it started about 62 ms after,
+        # leaving about 132 ms). Without the tail all 280 ms count, and it would be a turn.
         await rig.play(tone(280, 12000) + quiet(500))
         assert rig.heard() == [] and rig.of("user_speaking") == []
         await rig.play(tone(500, 12000) + quiet(200))  # well after the tail: heard
@@ -572,22 +573,23 @@ async def test_duck_off_still_interrupts():
 
 
 async def test_a_pause_at_the_decision_waits_for_the_detectors_verdict(monkeypatch):
-    # stop_secs 0.5 makes the detector's run of silence long enough to aim at: 400 ms of speech,
-    # a 400 ms pause (the detector would need 512 ms to confirm a stop), then speech again.
-    monkeypatch.setattr(hearing, "VAD_STOP_SECS", 0.5)
+    # stop_secs 0.8 makes the detector's run of silence long enough to aim at: 400 ms of speech,
+    # a 600 ms pause (the detector would need 800 ms to confirm a stop), then speech again.
+    monkeypatch.setattr(hearing, "VAD_STOP_SECS", 0.8)
     settings = settings_with(talk_over=talk_over(barge_in_after_ms=350))
     rig = await TalkRig(tts=FakeTTS(seconds=3.0)).start(settings)
     try:
         await rig.george_starts(5, "A long sentence.")
         await asyncio.sleep(0.2)
         began = time.monotonic()
-        await rig.play(tone(400, 12000) + quiet(400) + tone(900, 12000) + quiet(800))
+        await rig.play(tone(400, 12000) + quiet(600) + tone(900, 12000) + quiet(1100))
         await wait_for(lambda: rig.heard(), timeout=5)
         await asyncio.sleep(0.2)
         assert rig.levels() == [0.3, 0.0, 1.0] and rig.of("interrupted") == [5]
-        # The decision falls at about 606 ms, inside the pause: it waits until the speech
-        # resumes (about 832 ms). 720 ms is about 114 ms after the one and 112 ms before the other.
-        assert rig.target_at(0.0) - began > 0.72
+        # The decision falls at about 606 ms, inside the pause (about 432 to 1,000 ms): it waits
+        # until the speech resumes (about 1,032 ms). 820 ms is about 214 ms after the one and
+        # 212 ms before the other (under a 15.6 ms timer, at most about 35 ms early was seen).
+        assert rig.target_at(0.0) - began > 0.82
         assert rig.heard() == ["fresh words"]
         assert rig.of("user_speaking") == [True, False]
     finally:
@@ -803,29 +805,36 @@ async def test_a_false_alarm_inside_an_open_turn_leaves_user_speaking_to_the_tur
 
 
 async def test_a_decision_in_the_tail_after_a_piece_cuts_the_rest_of_that_turn():
-    """R17: the decision lands in the 250 ms after a piece has ended while the turn's next piece
-    is still being made: `interrupted` follows `speaking off`, and that piece is never spoken."""
+    """R17: the decision lands in the tail after a piece has ended while the turn's next piece
+    is still being made: `interrupted` follows `speaking off`, and that piece is never spoken.
+
+    So that the outcome does not hang on a narrow wall-clock window between two separately paced
+    streams (the sink and the microphone; Windows' 15.6 ms timer moves both), this rig's tail is
+    four times talkover.TAIL_MS (1 s; with TAIL_MS = 0 it is 0 and the test fails) and the
+    second piece is held 3 s."""
+    from jarvis_voice_helper import talkover
 
     class SlowSecond(FakeTTS):
         async def run_tts(self, text, context_id):
             if self.sentences:
-                await asyncio.sleep(1.5)  # the next piece is still being made
+                await asyncio.sleep(3.0)  # the next piece is still being made
             async for frame in super().run_tts(text, context_id):
                 yield frame
 
-    rig = await TalkRig(tts=SlowSecond(seconds=0.8)).start(settings_with(talk_over=talk_over()))
+    rig = TalkRig(tts=SlowSecond(seconds=0.8))
+    rig.speaker._voice._tail = 4 * talkover.TAIL_MS / 1000
+    await rig.start(settings_with(talk_over=talk_over()))
     try:
-        began = await rig.george_starts(6, "First piece.", "Second piece.")
-        # Timings from George's first sound: the first piece ends at 0.8 s, its tail at 1.05 s,
-        # the second piece cannot start before about 1.5 s. Speech fed from 0.309 s: detected at
-        # about 0.565 s (George sounding: rule 1), confirmed after 300 ms more of sound (about
-        # 0.865 s) and stopped after 60 ms more (about 0.925 s): 125 ms after the piece's end and
-        # 125 ms before the tail's, and about 575 ms before the second piece could start.
-        while time.monotonic() < began + 0.309:
-            await asyncio.sleep(0.002)
+        await rig.george_starts(6, "First piece.", "Second piece.")
+        await wait_for(lambda: rig.of("speaking") == [True, False], timeout=5)
+        ended = time.monotonic()  # the first piece has ended (0.8 s); its tail runs to 1.8 s
+        # Speech fed from the piece's end: detected after 256 ms of it (in the tail: rule 1),
+        # confirmed after 300 ms more, George stopped after 60 ms more: about 616 ms after the
+        # end, about 384 ms before the tail runs out, about 1.6 s before the second piece could
+        # start (3.0 s after the first was made), and wholly after `speaking off`.
         await rig.play(tone(1200, 12000) + quiet(300))
         await wait_for(lambda: rig.heard(), timeout=5)
-        await asyncio.sleep(1.5)  # long enough for the second piece to have played, if it could
+        await asyncio.sleep(max(0.0, ended + 2.6 - time.monotonic()))  # past the second's start
         assert rig.of("interrupted") == [6]
         kinds = [(e[0], e[1]) for e in rig.events if e[0] in ("speaking", "interrupted")]
         assert kinds == [("speaking", True), ("speaking", False), ("interrupted", 6)]
