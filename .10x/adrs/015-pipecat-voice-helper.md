@@ -60,3 +60,27 @@ Pipecat is an open-source (BSD-2) Python toolkit for voice agents. Its talk-over
 - **Echo on speakers** is unsolved until slice 3. Never sleeping makes it matter more.
 - **Licences.** Kokoro's pronunciation data (espeak-ng) is GPL-3.0. Fine for personal use; to be checked, with every helper dependency, before JARVIS is offered to other families.
 - **Known limits carried to slice 2** are listed in `.10x/reviews/2026-11-27-voice-slice-1.md`.
+
+## Addendum, 29 Nov 2026: the helper listens
+**Status:** slice 2 built and reviewed on branch `voice-slice-2`; awaiting Manj's merge; live check pending. Design revision 3 and `.10x/reviews/2026-11-29-voice-slice-2.md` hold the detail and every ruling.
+
+### Decision
+- **The helper now hears while JARVIS is awake.** Its pipeline gained a microphone with a listen gate, Silero speech detection, faster-whisper `base.en` on the CPU (C-3), Smart Turn v3 for the end of a turn, and talk-over: George dips, fades and stops when someone speaks over him (C-1). It sends what it heard as one `heard` line (protocol 2).
+- **The app keeps the wake word and stays the fallback.** A small rule decides who listens: the app's ears in standby and whenever no listening helper is there, the helper while awake (C-2, rulings R1, R28).
+- **The core gained turn numbers and an own-voice guard**, so a talked-over reply is dropped and George's own words are not sent as a request (rulings R19, R21, R23, R24).
+- The ADR-005 replacement announced above now takes effect for requests while awake; the Rust ears still hear the wake word and whenever the helper cannot.
+
+### What stayed fixed
+- The helper makes no network call at run time: `HF_HUB_OFFLINE=1` is set and models load from local paths only (`helper/jarvis_voice_helper/main.py:338`). All downloads are the app's, each pinned by SHA-256.
+- The helper holds no key and never calls Claude. Sound stays on the PC (ADR-004).
+- Pipecat stays pinned at 1.17.0 (`helper/pyproject.toml:7`), with `uv sync --locked` in CI.
+- Nothing said is logged: counts and timings only.
+
+### New costs and risks, and where each is guarded
+- **Two private Pipecat parts.** The helper relies on `SegmentedSTTService._speech_buffer` (to keep the first word) and the VAD analyzer's `_vad_state` (to judge talk-over). If an upgrade removes either, the helper refuses to start with `PipecatChanged`, loudly, instead of running with talk-over that never stops George (`hearing.py:92-98`, `451-452`, `660-661`; fix `0e13415`).
+- **The speech model is a new download** of about 140 MB. Its four files are pinned by SHA-256 (`crates/jarvis-helper/src/install.rs:47-71`); CI checks the pins on every helper build (`.github/workflows/helper.yml:131`), and checked them once against a fresh second download (ruling R26; Voice helper run 46243396365). If the files cannot be fetched, the helper still speaks and the app's ears hear (ruling R27).
+- **A part that stops working ends the helper.** If Pipecat marks the voice, the recogniser or the output unusable, the helper exits, so the app restarts it once and then falls back, instead of a helper that is alive but mute or deaf (`pipeline.py:148`; fix `4ce069d`).
+- **The archive grew** from 85,816,946 bytes (`voice-helper-v1`) to 143,112,908 bytes (`voice-helper-v2`), because it now carries faster-whisper, CTranslate2 and PyAV. Together with the speech model, a first start downloads about 283 MB before the new voice and the wake word are ready (`app/src-tauri/src/lib.rs:881-888`). That download has no time limit yet (slice 3).
+- **Windows runs timers and tasks differently.** Two failures seen only on the Windows CI runner came from its coarse timer (audio played faster than real time) and from the order in which Pipecat's tasks ran (a cough's sound was transcribed). Both were fixed at the cause (Task 5, fix rounds 2 and 3). Two test tools now guard them: `helper/tests/coarse_timer.py` simulates the Windows timer, and `helper/tests/shuffled_tasks.py` shakes Pipecat's task order.
+- **Loudspeakers.** With talk-over on by default (C-1, reaffirmed by Manj as R32), George hears himself on loudspeakers and cuts his replies short; some cut-off words become paid requests. The escape is `mic_open_while_speaking = false`. Echo cancellation is slice 3.
+- **Licences** to check before JARVIS is offered to other families now include faster-whisper, CTranslate2 and PyAV with its FFmpeg libraries.

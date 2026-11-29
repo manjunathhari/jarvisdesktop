@@ -39,7 +39,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y portaudio19-dev
       - name: Install
-        run: uv sync --extra audio
+        run: uv sync --locked --extra audio
       - name: Lint
         run: uv run ruff check
       - name: Format
@@ -50,7 +50,7 @@ jobs:
   freeze:
     needs: test
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: helper
@@ -60,9 +60,26 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install
-        run: uv sync --extra audio
+        run: uv sync --locked --extra audio
       - name: Freeze
         run: uv run pyinstaller jarvis-voice-helper.spec --noconfirm
+      - name: Check that the frozen program holds the listening model files
+        # Fails the BUILD, not the user's first run, if either of Pipecat's two model files
+        # (Silero speech detection, Smart Turn v3) did not get into dist/.
+        shell: bash
+        run: |
+          missing=0
+          for f in \
+            "dist/jarvis-voice-helper/_internal/pipecat/audio/vad/data/silero_vad.onnx" \
+            "dist/jarvis-voice-helper/_internal/pipecat/audio/turn/smart_turn/data/smart-turn-v3.2-cpu.onnx"; do
+            if [ -s "$f" ]; then
+              echo "present: $f ($(stat -c %s "$f") bytes)"
+            else
+              echo "MISSING: $f"
+              missing=1
+            fi
+          done
+          exit "$missing"
       - name: Cache Kokoro model files
         uses: actions/cache@v4
         with:
@@ -88,6 +105,69 @@ jobs:
           7d5df8ecf7d4b1878015a32686053fd0eebe2bc377234608764cc0ef3636a6c5  kokoro-v1.0.onnx
           bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d  voices-v1.0.bin
           EOF
+      - name: Test which pieces of text the real voice cannot say
+        shell: bash
+        run: |
+          JARVIS_KOKORO_MODEL="$RUNNER_TEMP/kokoro/kokoro-v1.0.onnx" \
+          JARVIS_KOKORO_VOICES="$RUNNER_TEMP/kokoro/voices-v1.0.bin" \
+            uv run pytest -q -m needs_kokoro
+      - name: Cache Whisper model files
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/whisper
+          key: faster-whisper-base.en-v2
+      - name: Download Whisper model files
+        shell: bash
+        env:
+          WHISPER_BASE: https://huggingface.co/Systran/faster-whisper-base.en/resolve/main
+        run: |
+          mkdir -p "$RUNNER_TEMP/whisper"
+          for f in config.json model.bin tokenizer.json vocabulary.txt; do
+            if [ ! -s "$RUNNER_TEMP/whisper/$f" ]; then
+              curl -L --fail -o "$RUNNER_TEMP/whisper/$f" "$WHISPER_BASE/$f"
+            fi
+          done
+          ls -l "$RUNNER_TEMP/whisper"
+      - name: Check the Whisper files against their pins
+        # An independent check that the pins in crates/jarvis-helper/src/install.rs match what
+        # Hugging Face serves. Bare file names: $RUNNER_TEMP has backslashes on Windows.
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/whisper"
+          sha256sum -c <<'EOF'
+          f3bc3821e9fc76a27bae538e11ae5b677dcdd352b4600429ce7951d398569aeb  config.json
+          2a166925539a16005f14ff328359f9b9adb9dc4fb631bb3b227526862e93e2ef  model.bin
+          929c5252409436dce1b38a75d1abbcb5e132d170d8e324e4e04ed915fa2d22df  tokenizer.json
+          ff77588746d3a2595d32ab5b69ffd7b95ce2441ac57533cb66fc3eb575a115cf  vocabulary.txt
+          EOF
+      - name: Record the Whisper files' SHA-256
+        # The step above checks them against their pins; this shows them in the summary too.
+        # Bare names: see the Kokoro check.
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/whisper"
+          sums=$(sha256sum config.json model.bin tokenizer.json vocabulary.txt)
+          echo "$sums"
+          {
+            echo "### faster-whisper-base.en (SHA-256)"
+            echo ""
+            echo '```'
+            echo "$sums"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Self-test listening from source
+        # Kokoro speaks a phrase; it is fed at 16 kHz through Silero, Whisper and Smart Turn,
+        # first on its own (talk-over off), then over George (talk-over on), each case with a
+        # speaker of its own. Prints one numbers-only line per case as it ends (never the heard
+        # text). Worst case, every start and wait running out: about 15 s to start, 30 s to make
+        # the phrase, then per case a 60 s start, 5-10 s to close and its waits (plain 3.1 s
+        # feed + 20 + 0.5; talk-over 20 + 0.3 + 2.6 feed + 10 + 20 + 0.5): about 262 s in all.
+        shell: bash
+        run: |
+          timeout 360 uv run python -m jarvis_voice_helper --selftest-listen \
+            --model "$RUNNER_TEMP/kokoro/kokoro-v1.0.onnx" \
+            --voices "$RUNNER_TEMP/kokoro/voices-v1.0.bin" \
+            --whisper "$RUNNER_TEMP/whisper"
       - name: Self-test the frozen program
         # Fails the job unless the frozen exe speaks and its sound library is bundled.
         shell: bash
@@ -96,14 +176,36 @@ jobs:
             --model "$RUNNER_TEMP/kokoro/kokoro-v1.0.onnx" \
             --voices "$RUNNER_TEMP/kokoro/voices-v1.0.bin" \
             --require-audio-lib
+      - name: Self-test listening in the frozen program
+        # The same two cases as the from-source step above, run by the frozen exe: proves its
+        # bundle holds CTranslate2, PyAV, the tokenizer and Pipecat's model files. Needs no sound
+        # device. The numbers-only lines go to the job summary too (never what was heard).
+        shell: bash
+        run: |
+          set +e
+          timeout 360 dist/jarvis-voice-helper/jarvis-voice-helper.exe --selftest-listen \
+            --model "$RUNNER_TEMP/kokoro/kokoro-v1.0.onnx" \
+            --voices "$RUNNER_TEMP/kokoro/voices-v1.0.bin" \
+            --whisper "$RUNNER_TEMP/whisper" 2>&1 | tee "$RUNNER_TEMP/frozen-listen.txt"
+          code=${PIPESTATUS[0]}
+          {
+            echo "### Frozen listening self-test (exit $code)"
+            echo ""
+            echo '```'
+            grep '^selftest-listen:' "$RUNNER_TEMP/frozen-listen.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$code"
       - name: Smoke-test the frozen program's loop
-        # The real stdin/stdout loop with the real voice and a null audio output: catches native
-        # libraries that hang while the stdin reader is blocked.
+        # The real stdin/stdout loop with the real voice, a null audio output and, with --whisper,
+        # listening on a microphone that never makes a sound: catches native libraries that hang
+        # while the stdin reader is blocked.
         shell: bash
         run: |
           uv run python tests/smoke_loop.py --exe dist/jarvis-voice-helper/jarvis-voice-helper.exe \
             --model "$RUNNER_TEMP/kokoro/kokoro-v1.0.onnx" \
-            --voices "$RUNNER_TEMP/kokoro/voices-v1.0.bin"
+            --voices "$RUNNER_TEMP/kokoro/voices-v1.0.bin" \
+            --whisper "$RUNNER_TEMP/whisper"
       - name: Pack
         shell: bash
         run: |

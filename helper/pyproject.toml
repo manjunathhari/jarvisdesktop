@@ -1,10 +1,10 @@
 [project]
 name = "jarvis-voice-helper"
-version = "1.0.0"
+version = "2.0.0"
 description = "JARVIS voice helper: speaks text for the desktop app over JSON lines on stdin/stdout"
 requires-python = ">=3.12"
 dependencies = [
-    "pipecat-ai[kokoro]==1.17.0",
+    "pipecat-ai[kokoro,whisper]==1.17.0",
 ]
 
 [project.optional-dependencies]
@@ -43,3 +43,4 @@ faulthandler_timeout = 120
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 pythonpath = ["."]
+markers = ["needs_kokoro: needs the real Kokoro files (JARVIS_KOKORO_MODEL, JARVIS_KOKORO_VOICES)"]

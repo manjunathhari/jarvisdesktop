@@ -31,6 +31,8 @@ pub enum UiEvent {
     Mic(bool),
     /// Close the app (after the goodbye has had a moment to play).
     Quit,
+    /// George's own words were heard and dropped (no text: the app counts these).
+    OwnVoiceDropped,
 }
 
 pub trait Ui: Send + Sync + 'static {
@@ -81,6 +83,7 @@ async fn run(
                 Effect::Mic(on) => ui.emit(UiEvent::Mic(on)),
                 Effect::Screen(v) => ui.emit(UiEvent::Screen(v)),
                 Effect::Quit => ui.emit(UiEvent::Quit),
+                Effect::OwnVoiceDropped => ui.emit(UiEvent::OwnVoiceDropped),
                 Effect::SetTimer { timer, id, after } => {
                     let tx = tx.clone();
                     tokio::spawn(async move {
@@ -88,26 +91,41 @@ async fn run(
                         let _ = tx.send(Event::Timeout { timer, id });
                     });
                 }
-                Effect::Dispatch { action, depth } => {
+                Effect::Dispatch {
+                    action,
+                    depth,
+                    turn,
+                } => {
                     let (tx, registry) = (tx.clone(), registry.clone());
                     let screen = coordinator.screen().clone();
                     tokio::spawn(async move {
                         let ev = match registry.dispatch(&action, &screen).await {
-                            Ok(output) => Event::ActionDone { output, depth },
-                            Err(e) => Event::ActionFailed(plain_failure(e)),
+                            Ok(output) => Event::ActionDone {
+                                output,
+                                depth,
+                                turn,
+                            },
+                            Err(e) => Event::ActionFailed {
+                                turn,
+                                message: plain_failure(e),
+                            },
                         };
                         let _ = tx.send(ev);
                     });
                 }
                 Effect::Think {
+                    turn,
                     utterance,
                     screen_summary,
                     history,
                 } => {
                     let tx = tx.clone();
                     let Some(brain) = brain.clone() else {
-                        let _ = tx.send(Event::BrainSpeech(NO_KEY_REPLY.into()));
-                        let _ = tx.send(Event::BrainDone);
+                        let _ = tx.send(Event::BrainSpeech {
+                            turn,
+                            text: NO_KEY_REPLY.into(),
+                        });
+                        let _ = tx.send(Event::BrainDone { turn });
                         continue;
                     };
                     let req = BrainRequest {
@@ -135,8 +153,12 @@ async fn run(
                                         );
                                     }
                                     let _ = tx.send(match ev {
-                                        BrainEvent::Speech(s) => Event::BrainSpeech(s),
-                                        BrainEvent::Action(a) => Event::BrainAction(a),
+                                        BrainEvent::Speech(text) => {
+                                            Event::BrainSpeech { turn, text }
+                                        }
+                                        BrainEvent::Action(action) => {
+                                            Event::BrainAction { turn, action }
+                                        }
                                     });
                                 }
                             };
@@ -163,12 +185,12 @@ async fn run(
                             }
                         };
                         let done = match result {
-                            Some(Ok(())) => Event::BrainDone,
+                            Some(Ok(())) => Event::BrainDone { turn },
                             Some(Err(e)) => {
                                 tracing::warn!(error = %e, "brain failed");
-                                Event::BrainFailed
+                                Event::BrainFailed { turn }
                             }
-                            None => Event::BrainFailed,
+                            None => Event::BrainFailed { turn },
                         };
                         let _ = tx.send(done);
                     });
@@ -517,5 +539,161 @@ mod tests {
             ui.spoken()
         );
         assert!(ui.last_screen().is_none());
+    }
+
+    /// Answers each request by its utterance: events at offsets from the request, then returns
+    /// at `finish` (never if None). Unknown requests return at once.
+    type Script = (&'static str, Vec<(Duration, BrainEvent)>, Option<Duration>);
+    struct ByRequest(Vec<Script>);
+    #[async_trait]
+    impl Brain for ByRequest {
+        async fn think(
+            &self,
+            req: BrainRequest,
+            tx: mpsc::Sender<BrainEvent>,
+        ) -> Result<(), BrainError> {
+            let start = tokio::time::Instant::now();
+            let Some((_, events, finish)) = self.0.iter().find(|(u, ..)| *u == req.utterance)
+            else {
+                return Ok(());
+            };
+            for (at, ev) in events {
+                tokio::time::sleep_until(start + *at).await;
+                tx.send(ev.clone()).await.ok();
+            }
+            match finish {
+                Some(at) => {
+                    tokio::time::sleep_until(start + *at).await;
+                    Ok(())
+                }
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    fn speech(at: u64, text: &str) -> (Duration, BrainEvent) {
+        (Duration::from_secs(at), BrainEvent::Speech(text.into()))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_runtime_stamps_brain_events_with_the_turn_it_was_given() {
+        let brain = ByRequest(vec![
+            (
+                "tell me a story",
+                vec![speech(3, "Old reply.")],
+                Some(Duration::from_secs(4)),
+            ),
+            (
+                "what time is it",
+                vec![speech(0, "New reply.")],
+                Some(Duration::ZERO),
+            ),
+        ]);
+        let (h, ui) = start(Some(Arc::new(brain)));
+        h.send(Event::Utterance("tell me a story".into()));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        h.send(Event::Interrupted);
+        h.send(Event::Utterance("what time is it".into()));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        settle().await;
+        // Turn 1's late speech and done (at 3 s and 4 s) are its own, so they are ignored.
+        assert_eq!(ui.spoken(), vec!["New reply."]);
+        assert_eq!(ui.last_status(), Some(Mode::FollowUp));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_talked_over_brain_that_times_out_says_nothing() {
+        // Stage 1: no first event by 8 s.
+        let brain = ByRequest(vec![
+            ("tell me a story", vec![], None),
+            (
+                "what time is it",
+                vec![speech(0, "Nine.")],
+                Some(Duration::ZERO),
+            ),
+        ]);
+        let (h, ui) = start(Some(Arc::new(brain)));
+        h.send(Event::Utterance("tell me a story".into()));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        h.send(Event::Interrupted);
+        h.send(Event::Utterance("what time is it".into()));
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        settle().await;
+        assert!(!apologised(&ui), "{:?}", ui.spoken());
+        assert_eq!(ui.spoken(), vec!["Nine."]);
+        assert_eq!(ui.last_status(), Some(Mode::FollowUp));
+
+        // Stage 2: started in time, still running at 30 s.
+        let brain = ByRequest(vec![
+            ("tell me a story", vec![speech(1, "Starting.")], None),
+            (
+                "what time is it",
+                vec![speech(0, "Nine.")],
+                Some(Duration::ZERO),
+            ),
+        ]);
+        let (h, ui) = start(Some(Arc::new(brain)));
+        h.send(Event::Utterance("tell me a story".into()));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        h.send(Event::Interrupted);
+        h.send(Event::Utterance("what time is it".into()));
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        settle().await;
+        assert!(!apologised(&ui), "{:?}", ui.spoken());
+        assert_eq!(ui.spoken(), vec!["Starting.", "Nine."]);
+    }
+
+    /// Like `News`, but takes 3 s.
+    struct SlowNews;
+    #[async_trait]
+    impl Module for SlowNews {
+        fn actions(&self) -> Vec<ActionSpec> {
+            vec![ActionSpec {
+                name: "slow_news".into(),
+                description: "d".into(),
+                input_schema: json!({"type":"object","properties":{}}),
+            }]
+        }
+        async fn handle(&self, a: &Action, s: &ScreenState) -> Result<ModuleOutput, ActionError> {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            News.handle(a, s).await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_action_of_a_talked_over_turn_updates_the_screen_but_says_nothing() {
+        let brain = ByRequest(vec![(
+            "bring me the news",
+            vec![(
+                Duration::ZERO,
+                BrainEvent::Action(Action::new("slow_news", json!({}))),
+            )],
+            Some(Duration::from_secs(10)),
+        )]);
+        let mut reg = Registry::new();
+        reg.register(Box::new(SlowNews));
+        let ui = Arc::new(Recorder::default());
+        let (h, fut) = runtime("Manj", Some(Arc::new(brain)), Arc::new(reg), ui.clone());
+        tokio::spawn(fut);
+        h.send(Event::Utterance("bring me the news".into()));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        h.send(Event::Interrupted);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        settle().await;
+        assert_eq!(ui.last_screen().expect("screen update").panels.len(), 1);
+        assert!(ui.spoken().is_empty(), "{:?}", ui.spoken());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn own_voice_dropped_reaches_the_ui() {
+        let (h, ui) = start(None);
+        h.send(Event::Wake { hour: 20 });
+        h.send(Event::Interrupted);
+        h.send(Event::Utterance("good evening manj how can i help".into()));
+        settle().await;
+        let events = ui.0.lock().unwrap().clone();
+        assert!(events.contains(&UiEvent::OwnVoiceDropped), "{events:?}");
+        assert!(!events.iter().any(|e| matches!(e, UiEvent::Heard(_))));
+        assert_eq!(ui.spoken(), vec!["Good evening, Manj. How can I help?"]);
     }
 }

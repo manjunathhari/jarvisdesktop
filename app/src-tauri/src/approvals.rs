@@ -140,6 +140,18 @@ pub fn take_spoken_decision(
     }
 }
 
+/// Whether `text` is a decision phrase while a card is open (one card, or several). A line
+/// heard where it may not decide (the first after an interruption: it may be George's own
+/// word) is then dropped by the caller, neither decided nor sent on as a request.
+#[cfg(windows)]
+pub fn is_open_decision(slot: &NodeSlot, text: &str) -> bool {
+    let Some(node) = node(slot) else {
+        return false;
+    };
+    let (pending, only) = node.voice_target();
+    intercept(text, pending, only) != Intercept::Pass
+}
+
 #[tauri::command]
 pub async fn decide_approval(
     outbox_id: String,

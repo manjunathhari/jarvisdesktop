@@ -1,10 +1,15 @@
 """Loop smoke test of the real helper program (standard library only; not collected by pytest).
 
-    python tests/smoke_loop.py --exe <program and args...> --model M --voices V
+    python tests/smoke_loop.py --exe <program and args...> --model M --voices V [--whisper W]
 
 Starts the program with `--output null`, sends hello and one say, and requires ready, speaking on,
-speaking off, a clean exit 0 on shutdown, and protocol lines only on stdout. Any timeout or wrong
-line kills the child, prints its stderr and stdout and exits 1.
+speaking off; then a turn whose first say is a lone bullet (the real voice makes no sound of it)
+and whose second is a short sentence, which must reach speaking on within 2.9 s; then a clean exit 0
+on shutdown, and protocol lines only on stdout. With `--whisper W` the hello also turns listening
+on (and the program gets `--input null`, a microphone that never makes a sound): ready must say
+listens true, and after `listen on` and about a second no `heard` or `error` line may arrive and
+the program must still be running; then `listen off` and the speaking checks above. Any timeout
+or wrong line kills the child, prints its stderr and stdout and exits 1.
 """
 
 import argparse
@@ -17,7 +22,29 @@ import threading
 import time
 
 PHRASE = "Good evening, Manj. All systems are ready."
+SHORT = "All good."  # quick to synthesize, so the 2 s budget below measures a delay, not the voice
+LISTEN_QUIET_SECS = 1.0  # how long a silent microphone is watched after `listen on`
 READY_SECS, SPEAK_SECS, EXIT_SECS = 180, 120, 30
+AFTER_SKIPPED_SECS = (
+    2.9  # Pipecat holds a silent piece 3 s, so a delay shows; leaves slow-runner room
+)
+
+
+def listening_problem(raw_lines: list[bytes], alive: bool) -> str | None:
+    """The problem with a second of a silent microphone, or None. Never repeats what was heard."""
+    for raw in raw_lines:
+        try:
+            got = json.loads(raw)
+        except ValueError:
+            return f"stdout line is not protocol JSON: {raw!r}"
+        kind = got.get("type") if isinstance(got, dict) else None
+        if kind == "heard":
+            return "a heard line arrived from a silent microphone"
+        if kind == "error":
+            return f"an error line arrived while listening: {raw!r}"
+    if not alive:
+        return "the program ended while listening"
+    return None
 
 
 def main() -> int:
@@ -28,18 +55,19 @@ def main() -> int:
         return 2
     start = argv.index("--exe") + 1
     end = start
-    while end < len(argv) and argv[end] not in ("--model", "--voices"):
+    while end < len(argv) and argv[end] not in ("--model", "--voices", "--whisper"):
         end += 1
     exe = argv[start:end]
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True)
     parser.add_argument("--voices", required=True)
+    parser.add_argument("--whisper")
     args = parser.parse_args(argv[: start - 1] + argv[end:])
     args.exe = exe
 
     env = {**os.environ, "JARVIS_HELPER_DEBUG_STACKS": "60"}
     child = subprocess.Popen(
-        [*args.exe, "--output", "null"],
+        [*args.exe, "--output", "null", *(["--input", "null"] if args.whisper else [])],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -96,7 +124,7 @@ def main() -> int:
 
     hello = {
         "type": "hello",
-        "protocol": 1,
+        "protocol": 2,
         "settings": {
             "voice": "bm_george",
             "tts_speed": 1.0,
@@ -105,13 +133,33 @@ def main() -> int:
             "output_device": None,
         },
     }
+    if args.whisper:
+        hello["settings"]["listen"] = {"enabled": True, "whisper_path": args.whisper}
     send(hello)
-    if problem := expect({"type": "ready"}, READY_SECS):
+    wanted_ready = {"type": "ready", "listens": True} if args.whisper else {"type": "ready"}
+    if problem := expect(wanted_ready, READY_SECS):
         return fail(problem)
+    if args.whisper:
+        send({"type": "listen", "on": True})
+        time.sleep(LISTEN_QUIET_SECS)
+        arrived = []
+        while not lines.empty():
+            raw = lines.get()
+            if raw:
+                arrived.append(raw)
+        if problem := listening_problem(arrived, child.poll() is None):
+            return fail(f"listening: {problem}")
+        send({"type": "listen", "on": False})
     send({"type": "say", "turn": 1, "text": PHRASE})
     for wanted in ({"type": "speaking", "on": True}, {"type": "speaking", "on": False}):
         if problem := expect(wanted, SPEAK_SECS):
             return fail(problem)
+    send({"type": "say", "turn": 2, "text": "\u2022"})
+    send({"type": "say", "turn": 2, "text": SHORT})
+    if problem := expect({"type": "speaking", "on": True, "turn": 2}, AFTER_SKIPPED_SECS):
+        return fail(f"after a piece with nothing to say: {problem}")
+    if problem := expect({"type": "speaking", "on": False, "turn": 2}, SPEAK_SECS):
+        return fail(problem)
     send({"type": "shutdown"})
     try:
         code = child.wait(timeout=EXIT_SECS)
@@ -130,7 +178,11 @@ def main() -> int:
             json.loads(raw)
         except ValueError:
             return fail(f"stdout line is not protocol JSON: {raw!r}")
-    print("SMOKE OK: ready, speaking on, speaking off, exit 0, stdout is protocol lines only")
+    listened = "listening on and off with a silent microphone, " if args.whisper else ""
+    print(
+        f"SMOKE OK: ready, {listened}speaking on, speaking off, no wait after a skipped piece, "
+        "exit 0, stdout is protocol lines only"
+    )
     return 0
 
 

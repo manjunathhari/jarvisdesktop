@@ -16,11 +16,14 @@ use jarvis_core::action::Registry;
 use jarvis_core::brain::Brain;
 use jarvis_core::coordinator::{Event, Mode};
 use jarvis_core::runtime::{runtime, Handle, Ui, UiEvent};
+use jarvis_core::Speaks;
+use jarvis_helper::hearing::{HearingRouter, Update};
 use jarvis_helper::supervisor::{Supervisor, VoiceSlot};
+use jarvis_helper::HelperVoice;
 use jarvis_modules::{HttpFetch, LiveTvModule, NewsModule, ScreenModule, SourcesConfig};
 use serde::Serialize;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -74,30 +77,209 @@ fn speak_or_caption(app: &AppHandle, voice: &VoiceSlot, text: &str) -> tauri::Re
 struct Listening {
     ears: jarvis_ears::Ears,
     mic: jarvis_ears::capture::Mic,
-    /// The "Hey Jarvis" spotter loaded (design 2026-11-25).
-    wake: bool,
 }
 
 impl Listening {
-    /// Point the mic and ears at what JARVIS is doing now. The mic is on while JARVIS waits for
-    /// a command, and while it is idle with the wake word available (sound is checked on this
-    /// PC only); off while thinking and when the mic was turned off ("stop listening").
-    fn follow(&self, m: Mode) {
-        let command = matches!(m, Mode::Listening | Mode::FollowUp);
-        let wake = self.wake && m == Mode::Idle;
-        self.mic.set_active(command || wake);
-        self.ears.set_listening(command);
-        self.ears.set_wake(wake);
+    /// Apply what the hearing router changed for the mic and the ears. The mic is on whenever
+    /// something listens (the ears for a command or for the wake word, or the voice helper);
+    /// off while nothing does, such as when the mic was turned off ("stop listening").
+    fn apply(&self, u: Update) {
+        if let Some(on) = u.mic {
+            self.mic.set_active(on);
+        }
+        if let Some(on) = u.ears_command {
+            self.ears.set_listening(on);
+        }
+        if let Some(on) = u.ears_wake {
+            self.ears.set_wake(on);
+        }
     }
 }
-type EarsSlot = Arc<Mutex<Option<Listening>>>;
-/// JARVIS's latest mode, for ears that become ready after it changed.
+
+/// Who hears (R28): the app's ears or the voice helper. The router decides; this applies what
+/// it changed, under one lock, so changes from the runtime (JARVIS's mode), the ears and the
+/// helper (ready, closed, stopped) are applied in the order they were made.
+struct HearingHub {
+    state: Mutex<HearingState>,
+    /// The coordinator, for `Event::TalkOver` and what the helper heard. Set in `setup` before
+    /// anything that can change the router is spawned.
+    jarvis: OnceLock<Handle>,
+    /// What a spoken approval needs. Set in `setup` with `jarvis`.
+    #[cfg(windows)]
+    heard: OnceLock<HeardCtx>,
+}
+
+struct HearingState {
+    router: HearingRouter,
+    /// The microphone and the ears, once their models are ready.
+    ears: Option<Listening>,
+    /// The voice of the helper that is the voice now, whether or not it listens.
+    helper: Option<Arc<HelperVoice>>,
+}
+
+impl Default for HearingHub {
+    fn default() -> Self {
+        HearingHub {
+            // Talk-over stays off until voice.toml is read (`voice_mode::start`).
+            state: Mutex::new(HearingState {
+                router: HearingRouter::new(false),
+                ears: None,
+                helper: None,
+            }),
+            jarvis: OnceLock::new(),
+            #[cfg(windows)]
+            heard: OnceLock::new(),
+        }
+    }
+}
+
+impl HearingHub {
+    /// Change the router's inputs with `f` and apply the update it returns, under the lock.
+    /// Everything applied here only queues a message (ears, mic, helper, coordinator): nothing
+    /// blocks or calls back into the hub.
+    fn change(&self, f: impl FnOnce(&mut HearingState) -> Update) {
+        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let u = f(&mut s);
+        if let Some(l) = &s.ears {
+            l.apply(u);
+        }
+        if let (Some(on), Some(helper)) = (u.helper_listen, &s.helper) {
+            helper.listen(on);
+        }
+        if let (Some(on), Some(jarvis)) = (u.talk_over, self.jarvis.get()) {
+            jarvis.send(Event::TalkOver(on));
+        }
+    }
+
+    /// George is about to be stopped (`UiEvent::StopSpeaking`, before the voice's `stop`): if
+    /// the helper is the voice and speaking now, the next `heard` may not decide an approval
+    /// (R31; the router ignores a helper that does not listen). Takes only the hub's lock.
+    fn stopping(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let speaking = s.helper.as_ref().is_some_and(|h| h.is_speaking());
+        if let (true, Some(generation)) = (speaking, s.router.helper()) {
+            s.router.stopped_while_speaking(generation);
+        }
+    }
+}
+
+/// The voice helper's side of the hub (R28, R29). The `generation` is `voice_mode`'s: the
+/// router ignores every helper but the current one.
+#[cfg(windows)]
+impl HearingHub {
+    /// The helper of `generation` is the voice now. Its `listens` is read under the lock: the
+    /// link clears it before it reports `Closed`, so a helper that closes meanwhile is either
+    /// seen as not listening here or removed by its `Closed` straight after.
+    fn helper_ready(&self, generation: u64, voice: Arc<HelperVoice>) {
+        self.change(|s| {
+            let listens = voice.listens();
+            s.helper = Some(voice);
+            s.router.helper_ready(generation, listens)
+        });
+    }
+
+    /// The helper of `generation` closed or was stopped: the ears take over at once.
+    fn helper_gone(&self, generation: u64) {
+        self.change(|s| {
+            if s.router.helper() == Some(generation) {
+                s.helper = None;
+            }
+            s.router.helper_gone(generation)
+        });
+    }
+
+    /// The helper's `interrupted` (`current`: for the bridge's current turn), on its reader
+    /// thread: a current one goes straight into the coordinator's one channel, before the
+    /// `heard` that follows it on the same thread; a stale one only holds that `heard` back.
+    fn interrupted(&self, generation: u64, current: bool) {
+        let pass = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .router
+            .interrupted(generation, current);
+        if let (true, Some(jarvis)) = (pass, self.jarvis.get()) {
+            jarvis.send(Event::Interrupted);
+        }
+    }
+
+    /// The helper's `heard`, on its reader thread. The lock is released before `on_heard`.
+    fn heard(&self, generation: u64, text: String) {
+        let routed = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .router
+            .heard(generation);
+        if let Some(may_decide) = routed {
+            on_heard(self, text, HeardBy::Helper { may_decide });
+        }
+    }
+}
+
+/// What `on_heard` needs to take a spoken approval.
+#[cfg(windows)]
+struct HeardCtx {
+    app: AppHandle,
+    voice: VoiceSlot,
+    node: approvals::NodeSlot,
+}
+
+/// Who heard a line.
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+enum HeardBy {
+    /// The app's ears: their text is already trimmed and filtered for noise, and they never
+    /// hear George.
+    Ears,
+    /// The voice helper. `may_decide` is false for the first line after an `interrupted`: it
+    /// may be George's own word (R29).
+    Helper { may_decide: bool },
+}
+
+/// Something heard, by the ears or the voice helper: a spoken approval decision, or an
+/// utterance for the coordinator.
+#[cfg(windows)]
+fn on_heard(hub: &HearingHub, text: String, by: HeardBy) {
+    let (Some(ctx), Some(jarvis)) = (hub.heard.get(), hub.jarvis.get()) else {
+        return;
+    };
+    let (text, may_decide) = match by {
+        HeardBy::Ears => (text, true),
+        HeardBy::Helper { may_decide } => {
+            // The ears' own filter (`Ears`), applied once to the helper's text.
+            if jarvis_ears::is_noise(&text) {
+                return;
+            }
+            (text.trim().to_string(), may_decide)
+        }
+    };
+    tracing::debug!(chars = text.chars().count(), "heard");
+    if !may_decide && approvals::is_open_decision(&ctx.node, &text) {
+        // Perhaps George's own "approve" (R29): decided by nobody, and no paid request either.
+        tracing::info!("spoken_decision_held_back");
+        return;
+    }
+    if may_decide {
+        let (app, voice) = (ctx.app.clone(), ctx.voice.clone());
+        if approvals::take_spoken_decision(&ctx.node, &text, true, move |line| {
+            speak_locally(&app, &voice, line)
+        }) {
+            // Taken here, so the coordinator never reports it heard.
+            board::heard(&text);
+            return;
+        }
+    }
+    jarvis.send(Event::Utterance(text));
+}
+
+/// JARVIS's latest mode, for the Board's typed line.
 type ModeCell = Arc<Mutex<Mode>>;
 
 struct TauriUi {
     app: AppHandle,
     voice: VoiceSlot,
-    ears: EarsSlot,
+    hearing: Arc<HearingHub>,
     clock: server_mode::TurnClock,
     announcer: Arc<announce::Announcer>,
     mode: ModeCell,
@@ -110,11 +292,16 @@ impl Ui for TauriUi {
             UiEvent::Screen(v) => app.emit("jarvis://screen", v),
             UiEvent::Speak(s) => {
                 board::spoke(&s);
-                self.clock.speaking();
+                // A piece with nothing to say is never sent to the helper: it starts no clock.
+                if jarvis_helper::link::speakable(&s) {
+                    self.clock.speaking();
+                }
                 let _ = app.emit("jarvis://caption", &s);
                 speak_or_caption(app, &self.voice, &s)
             }
             UiEvent::StopSpeaking => {
+                // Before the stop, and with no other lock held (R31).
+                self.hearing.stopping();
                 if let Some(v) = self.voice.lock().ok().as_deref().and_then(Option::as_ref) {
                     v.stop();
                 }
@@ -132,9 +319,7 @@ impl Ui for TauriUi {
                 if let Ok(mut cell) = self.mode.lock() {
                     *cell = m;
                 }
-                if let Some(l) = self.ears.lock().ok().as_deref().and_then(Option::as_ref) {
-                    l.follow(m);
-                }
+                self.hearing.change(|s| s.router.set_mode(m));
                 let r = app.emit("jarvis://status", m);
                 // Results Jarvis reported on its own, held until JARVIS was free.
                 for line in self.announcer.mode(m) {
@@ -150,6 +335,14 @@ impl Ui for TauriUi {
                     tokio::time::sleep(Duration::from_millis(1600)).await;
                     app.exit(0);
                 });
+                Ok(())
+            }
+            UiEvent::OwnVoiceDropped => {
+                // A count only: the dropped words are never logged.
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static DROPPED: AtomicU64 = AtomicU64::new(0);
+                let count = DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
+                tracing::info!(count, "own_voice_dropped");
                 Ok(())
             }
         };
@@ -242,6 +435,11 @@ fn announce_locally(app: &AppHandle, voice: &VoiceSlot, text: &str) {
 }
 
 fn say_aloud(app: &AppHandle, voice: &VoiceSlot, text: &str) {
+    // So the coordinator recognises this line's echo after a talk-over (R24). Before the
+    // runtime's handle is managed there is no coordinator to tell.
+    if let Some(jarvis) = app.try_state::<Handle>() {
+        jarvis.send(Event::SpokeLocally(text.to_string()));
+    }
     let _ = app.emit("jarvis://caption", text);
     let _ = speak_or_caption(app, voice, text);
 }
@@ -337,15 +535,11 @@ async fn retry_voice(supervisor: State<'_, VoiceSupervisor>) -> Result<(), Strin
 #[cfg(windows)]
 async fn prepare_ears(
     app: AppHandle,
-    slot: EarsSlot,
+    hearing: Arc<HearingHub>,
     voice: VoiceSlot,
     models_dir: PathBuf,
     jarvis: Handle,
-    node: approvals::NodeSlot,
-    mode: ModeCell,
 ) {
-    // For a spoken "approve" / "deny" answered here, not by the coordinator (Task 7).
-    let (decision_app, decision_voice) = (app.clone(), voice.clone());
     use jarvis_ears::models::*;
     use jarvis_ears::sherpa::{KeywordWake, SileroVad, Whisper};
     use jarvis_ears::{capture::start_microphone, Ears, WakeDetector};
@@ -451,7 +645,7 @@ async fn prepare_ears(
         }
     };
     let has_wake = wake_detector.is_some();
-    let (wake_app, wake_jarvis) = (app.clone(), jarvis.clone());
+    let (wake_app, wake_jarvis) = (app.clone(), jarvis);
     let wake = wake_detector.map(|w| {
         let fire: Box<dyn FnMut() + Send> = Box::new(move || {
             bring_to_front(&wake_app);
@@ -459,37 +653,24 @@ async fn prepare_ears(
         });
         (w, fire)
     });
+    // A spoken "approve" / "deny" is answered in `on_heard`, not by the coordinator.
+    let heard_by_ears = hearing.clone();
     let ears = Ears::start_with_wake(
         Box::new(vad),
         Box::new(whisper),
         speaking,
-        Box::new(move |text| {
-            tracing::debug!(%text, "heard");
-            let (app, voice) = (decision_app.clone(), decision_voice.clone());
-            if approvals::take_spoken_decision(&node, &text, true, move |line| {
-                speak_locally(&app, &voice, line)
-            }) {
-                // Taken here, so the coordinator never reports it heard.
-                board::heard(&text);
-                return;
-            }
-            jarvis.send(Event::Utterance(text));
-        }),
+        Box::new(move |text| on_heard(&heard_by_ears, text, HeardBy::Ears)),
         wake,
     );
     let feed = ears.clone();
     match start_microphone(move |chunk| feed.push_audio(chunk)) {
         Ok(mic) => {
-            let l = Listening {
-                ears,
-                mic,
-                wake: has_wake,
-            };
+            let l = Listening { ears, mic };
             // Catch up with whatever JARVIS is doing now (idle: start listening for the phrase).
-            l.follow(mode.lock().map(|m| *m).unwrap_or(Mode::Idle));
-            if let Ok(mut s) = slot.lock() {
-                *s = Some(l);
-            }
+            hearing.change(|s| {
+                s.ears = Some(l);
+                s.router.ears_ready(has_wake)
+            });
             tracing::info!(wake_word = has_wake, "listening is ready");
             status("ready", 100);
         }
@@ -503,12 +684,10 @@ async fn prepare_ears(
 #[cfg(not(windows))]
 async fn prepare_ears(
     _app: AppHandle,
-    _slot: EarsSlot,
+    _hearing: Arc<HearingHub>,
     _voice: VoiceSlot,
     _models_dir: PathBuf,
     _jarvis: Handle,
-    _node: approvals::NodeSlot,
-    _mode: ModeCell,
 ) {
     let _: Option<Listening> = None;
 }
@@ -639,17 +818,23 @@ pub fn run() {
             app.manage(mode);
             let voice: VoiceSlot = Arc::new(Mutex::new(None));
             let clock = server_mode::TurnClock::default();
+            let hearing = Arc::new(HearingHub::default());
             // The voice supervisor, built now and started below, before the ears.
             #[cfg(windows)]
-            let voice_start = data_dir
-                .as_deref()
-                .map(|dir| voice_mode::start(app.handle(), voice.clone(), dir, clock.clone()));
+            let voice_start = data_dir.as_deref().map(|dir| {
+                voice_mode::start(
+                    app.handle(),
+                    voice.clone(),
+                    dir,
+                    clock.clone(),
+                    hearing.clone(),
+                )
+            });
             #[cfg(windows)]
             let supervisor: VoiceSupervisor = voice_start.as_ref().map(|(s, _)| s.clone());
             #[cfg(not(windows))]
             let supervisor: VoiceSupervisor = None;
             app.manage(supervisor);
-            let ears: EarsSlot = Arc::new(Mutex::new(None));
             let mode: ModeCell = Arc::new(Mutex::new(Mode::Idle));
             app.manage(mode.clone());
             let announcer = Arc::new(announce::Announcer::default());
@@ -664,12 +849,20 @@ pub fn run() {
             let ui = Arc::new(TauriUi {
                 app: app.handle().clone(),
                 voice: voice.clone(),
-                ears: ears.clone(),
+                hearing: hearing.clone(),
                 clock,
                 announcer: announcer.clone(),
-                mode: mode.clone(),
+                mode,
             });
             let (handle, fut) = runtime(USER_NAME, brain, Arc::new(registry), ui);
+            // Before anything is spawned that could change who hears or hear something.
+            let _ = hearing.jarvis.set(handle.clone());
+            #[cfg(windows)]
+            let _ = hearing.heard.set(HeardCtx {
+                app: app.handle().clone(),
+                voice: voice.clone(),
+                node: node.clone(),
+            });
             board::create(app.handle());
             // The Board (slice 1) is the server's: it opens only when the node runs, and by
             // itself only on a monitor of its own.
@@ -678,13 +871,12 @@ pub fn run() {
                 board::start_recorder(app.handle(), &running);
                 board::open_at_start(app.handle());
             }
-            app.manage(node.clone());
+            app.manage(node);
             app.manage(voice.clone());
             tauri::async_runtime::spawn(fut);
             match app.path().app_local_data_dir() {
                 Ok(dir) => {
-                    let (app_handle, jarvis, node) =
-                        (app.handle().clone(), handle.clone(), node.clone());
+                    let (app_handle, jarvis) = (app.handle().clone(), handle.clone());
                     let models = dir.join("models");
                     tauri::async_runtime::spawn(async move {
                         // Voice first (the helper, or George built in), then hearing; one
@@ -693,7 +885,7 @@ pub fn run() {
                         if let Some((supervisor, engine)) = voice_start {
                             supervisor.start(engine).await;
                         }
-                        prepare_ears(app_handle, ears, voice, models, jarvis, node, mode).await;
+                        prepare_ears(app_handle, hearing, voice, models, jarvis).await;
                     });
                 }
                 Err(e) if cfg!(windows) => {

@@ -17,9 +17,28 @@ def add(name):
 
 
 # espeak-ng library and its data folder, kokoro-onnx data files, onnxruntime native libraries,
-# Pipecat's package data (and its lazily imported service modules).
-for package in ("espeakng_loader", "kokoro_onnx", "onnxruntime", "pipecat"):
+# Pipecat's package data (and its lazily imported service modules). For listening: faster_whisper
+# (its assets folder), ctranslate2 (its native libraries), av (PyAV, with the FFmpeg libraries it
+# carries) and tokenizers (its native extension). Each is named so that listening does not depend
+# on PyInstaller following an import.
+for package in (
+    "espeakng_loader",
+    "kokoro_onnx",
+    "onnxruntime",
+    "pipecat",
+    "faster_whisper",
+    "ctranslate2",
+    "av",
+    "tokenizers",
+):
     add(package)
+# Pipecat's two model files for listening (the Silero speech detector and Smart Turn v3). Listed
+# by name too: the workflow fails the build if either is missing from dist/.
+datas.extend(
+    collect_data_files(
+        "pipecat", includes=["audio/vad/data/*.onnx", "audio/turn/smart_turn/data/*.onnx"]
+    )
+)
 # PyAudio's native library, only when PyAudio is installed (optional "audio" extra).
 if importlib.util.find_spec("pyaudio") is not None:
     add("pyaudio")

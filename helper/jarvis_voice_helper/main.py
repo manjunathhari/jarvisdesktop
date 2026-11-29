@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import contextlib
+import logging
 import os
 import sys
 import threading
@@ -15,9 +16,14 @@ from jarvis_voice_helper.protocol import (
     BAD_HELLO,
     INTERNAL,
     MODEL_MISSING,
+    NO_INPUT_DEVICE,
     NO_OUTPUT_DEVICE,
+    WHISPER_MISSING,
     Error,
+    Heard,
     Hello,
+    Interrupted,
+    Listen,
     ModelMissing,
     NoOutputDevice,
     Ready,
@@ -26,10 +32,13 @@ from jarvis_voice_helper.protocol import (
     Speaker,
     Speaking,
     Stop,
+    UserSpeaking,
+    WhisperMissing,
 )
 
 Writer = Callable[[str], None]
-SpeakerFactory = Callable[[Callable[[bool, int], None]], Speaker]
+# Called as factory(on_speaking, on_heard=..., on_user_speaking=...).
+SpeakerFactory = Callable[..., Speaker]
 
 
 def _fail(writer: Writer, code: str, message: str, exit_code: int) -> int:
@@ -53,24 +62,46 @@ async def run(reader: AsyncIterable[str], writer: Writer, speaker_factory: Speak
     except Exception:
         hello = None
     if not isinstance(hello, Hello) or hello.protocol != protocol.PROTOCOL_VERSION:
-        return _fail(writer, BAD_HELLO, "first line must be a protocol 1 hello with settings", 2)
+        return _fail(
+            writer, BAD_HELLO, "first line must be a protocol 2 hello with valid settings", 2
+        )
 
     def on_speaking(on: bool, turn: int) -> None:
         writer(protocol.encode(Speaking(on=on, turn=turn)))
 
-    speaker = speaker_factory(on_speaking)
+    def on_heard(text: str) -> None:
+        # What was said goes to stdout as protocol, never to stderr.
+        writer(protocol.encode(Heard(text=text)))
+
+    def on_user_speaking(on: bool) -> None:
+        writer(protocol.encode(UserSpeaking(on=on)))
+
+    def on_interrupted(turn: int) -> None:
+        writer(protocol.encode(Interrupted(turn=turn)))
+
+    speaker = speaker_factory(on_speaking, on_heard=on_heard, on_user_speaking=on_user_speaking)
+    if hasattr(speaker, "on_interrupted"):  # a speaker that can be talked over
+        speaker.on_interrupted = on_interrupted  # type: ignore[attr-defined]
     try:
         await speaker.start(hello.settings)
     except NoOutputDevice as exc:
         await _close_quietly(speaker)
         return _fail(writer, NO_OUTPUT_DEVICE, str(exc), 3)
+    except WhisperMissing as exc:
+        await _close_quietly(speaker)
+        return _fail(writer, WHISPER_MISSING, str(exc), 3)
     except ModelMissing as exc:
         await _close_quietly(speaker)
         return _fail(writer, MODEL_MISSING, str(exc), 4)
     except Exception as exc:
         await _close_quietly(speaker)
         return _fail(writer, INTERNAL, type(exc).__name__, 1)
-    writer(protocol.encode(Ready(voice=hello.settings.voice)))
+    listens = hello.settings.listen.enabled and bool(getattr(speaker, "listens", False))
+    if hello.settings.listen.enabled and not listens:
+        # Never silently deaf: the app keeps its own ears on.
+        problem = getattr(speaker, "input_problem", None) or "the helper cannot listen"
+        writer(protocol.encode(Error(code=NO_INPUT_DEVICE, message=problem)))
+    writer(protocol.encode(Ready(voice=hello.settings.voice, listens=listens)))
 
     failure = asyncio.create_task(speaker.wait_failure())
 
@@ -97,6 +128,8 @@ async def run(reader: AsyncIterable[str], writer: Writer, speaker_factory: Speak
                 await speaker.say(msg.turn, msg.text)
             elif isinstance(msg, Stop):
                 await speaker.stop()
+            elif isinstance(msg, Listen) and listens:
+                await speaker.listen(msg.on)  # type: ignore[attr-defined]
     except Exception as exc:
         failure.cancel()
         await _close_quietly(speaker)
@@ -229,31 +262,92 @@ def _format(record) -> str:
     return _WITHHELD if _is_pipecat(record) else _FORMAT
 
 
+_STDLIB_WITHHELD = "(message withheld: it may contain spoken or heard text)"
+
+
+def _withholding_record_factory(make):
+    """Records of stdlib loggers carry no message text: only logger name and level survive.
+
+    faster_whisper and ctranslate2 (speech recognition) and kokoro_onnx log through stdlib
+    logging, some with handlers of their own, which no handler-level filter could cover; the
+    record factory is the one place every record is made.
+    """
+
+    def factory(*args, **kwargs):
+        record = make(*args, **kwargs)
+        record.msg, record.args = _STDLIB_WITHHELD, None
+        record.exc_info = record.exc_text = record.stack_info = None
+        return record
+
+    return factory
+
+
 def configure_logging(stream=None) -> None:
-    """Logs go to stderr at INFO or above, and what is spoken is never in them."""
+    """Logs go to stderr at INFO or above, and what is spoken or heard is never in them."""
     from loguru import logger
 
     logger.remove()
     logger.add(
         stream if stream is not None else sys.stderr, level="INFO", filter=_keep, format=_format
     )
+    # kokoro_onnx has its own stdlib logger (level from LOG_LEVEL, its own stderr handler) that
+    # logs phonemes at DEBUG, outside the filter above.
+    logging.getLogger("kokoro_onnx").setLevel(logging.WARNING)
+    # No stdlib logger (faster_whisper logs at INFO and DEBUG, kokoro_onnx at DEBUG) may emit
+    # below WARNING, whatever its own level or handlers; from WARNING up the text is withheld.
+    logging.disable(logging.INFO)
+    if not getattr(logging.getLogRecordFactory(), "_jarvis_withholds", False):
+        factory = _withholding_record_factory(logging.getLogRecordFactory())
+        factory._jarvis_withholds = True  # type: ignore[attr-defined]
+        logging.setLogRecordFactory(factory)
 
 
-def _real_speaker_factory(output: str = "device") -> SpeakerFactory:
-    def factory(on_speaking: Callable[[bool, int], None]) -> Speaker:
-        from jarvis_voice_helper.pipeline import PipecatSpeaker, local_output, null_output
+def _real_speaker_factory(output: str = "device", input_: str = "device") -> SpeakerFactory:
+    def factory(
+        on_speaking: Callable[[bool, int], None],
+        *,
+        on_heard: Callable[[str], None],
+        on_user_speaking: Callable[[bool], None],
+    ) -> Speaker:
+        from jarvis_voice_helper.pipeline import (
+            PipecatSpeaker,
+            local_input,
+            local_output,
+            null_input,
+            null_output,
+        )
 
-        sink = null_output if output == "null" else local_output
-        return PipecatSpeaker(on_speaking, sink_factory=sink)
+        return PipecatSpeaker(
+            on_speaking,
+            on_heard=on_heard,
+            on_user_speaking=on_user_speaking,
+            sink_factory=null_output if output == "null" else local_output,
+            input_factory=null_input if input_ == "null" else local_input,
+        )
 
     return factory
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Before anything imports kokoro_onnx: it reads LOG_LEVEL at import, and at DEBUG it logs the
+    # phonemes of every sentence (what is said) to stderr. The app clears it too; the helper
+    # does not rely on that.
+    os.environ.pop("LOG_LEVEL", None)
+    # Sound stays on the PC: models load from local paths only, and nothing is fetched or
+    # reported. Smart Turn would write the user's audio to disk with this set.
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+    os.environ.pop("PIPECAT_SMART_TURN_LOG_DATA", None)
     parser = argparse.ArgumentParser(prog="jarvis_voice_helper")
     parser.add_argument("--selftest", metavar="PATH", help="speak a test phrase into a WAV file")
+    parser.add_argument(
+        "--selftest-listen",
+        action="store_true",
+        help="hear a synthesised test phrase through the listening pipeline (no sound device)",
+    )
     parser.add_argument("--model")
     parser.add_argument("--voices")
+    parser.add_argument("--whisper", help="with --selftest-listen: the Whisper model folder")
     parser.add_argument(
         "--output",
         choices=["device", "null"],
@@ -262,11 +356,25 @@ def main(argv: list[str] | None = None) -> int:
         "device (default: device)",
     )
     parser.add_argument(
+        "--input",
+        choices=["device", "null"],
+        default="device",
+        help="diagnostic: 'null' is a microphone that never produces sound (default: device)",
+    )
+    parser.add_argument(
         "--require-audio-lib",
         action="store_true",
         help="with --selftest: also fail if the sound library (pyaudio) cannot be imported",
     )
     args = parser.parse_args(argv)
+
+    if args.selftest_listen:
+        if not (args.model and args.voices and args.whisper):
+            parser.error("--selftest-listen needs --model, --voices and --whisper")
+        configure_logging()
+        from jarvis_voice_helper import selftest
+
+        return selftest.run_listen(args.model, args.voices, args.whisper)
 
     if args.selftest:
         if not (args.model and args.voices):
@@ -283,6 +391,8 @@ def main(argv: list[str] | None = None) -> int:
     configure_logging()
     return asyncio.run(
         run(
-            StdinLines(private_stdin), make_writer(protocol_out), _real_speaker_factory(args.output)
+            StdinLines(private_stdin),
+            make_writer(protocol_out),
+            _real_speaker_factory(args.output, args.input),
         )
     )
