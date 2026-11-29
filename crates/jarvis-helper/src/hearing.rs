@@ -149,6 +149,13 @@ impl HearingRouter {
         self.update()
     }
 
+    /// Whether talk-over is configured changed (`mic_open_while_speaking`, read from
+    /// `voice.toml` when the voice starts).
+    pub fn set_talk_over(&mut self, configured: bool) -> Update {
+        self.talk_over = configured;
+        self.update()
+    }
+
     /// The app's ears are ready (with or without the wake word). New ears are told everything.
     pub fn ears_ready(&mut self, wake_word: bool) -> Update {
         self.ears = Some(Ears {
@@ -606,6 +613,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_talk_over_setting_is_an_input_like_the_others() {
+        let mut r = HearingRouter::new(false);
+        r.ears_ready(true);
+        r.helper_ready(1, true);
+        r.set_mode(Mode::Thinking);
+        assert!(!r.hearing().helper && !r.talk_over());
+        let u = r.set_talk_over(true);
+        assert_eq!(
+            (u.helper_listen, u.talk_over, u.mic),
+            (Some(true), Some(true), Some(true))
+        );
+        assert_eq!(r.set_talk_over(true), Update::default());
+        let u = r.set_talk_over(false);
+        assert_eq!((u.helper_listen, u.talk_over), (Some(false), Some(false)));
+        // set before any helper: nothing to apply, and it counts once one is ready
+        let mut r = HearingRouter::new(false);
+        assert_eq!(r.set_talk_over(true), Update::default());
+        assert_eq!(r.helper_ready(1, true).talk_over, Some(true));
+    }
+
     /// What the app has applied, built only from the updates the router returned.
     #[derive(Debug, Default)]
     struct Applied {
@@ -649,13 +677,13 @@ mod tests {
             seed % n
         };
         for run in 0..400 {
-            let configured = run % 2 == 0;
-            let mut r = HearingRouter::new(configured);
+            let mut r = HearingRouter::new(run % 2 == 0);
             let mut a = Applied::default();
             let mut generation = 0;
             for step in 0..60 {
-                match next(6) {
+                match next(7) {
                     0 | 1 => a.apply(r.set_mode(MODES[next(5) as usize])),
+                    6 => a.apply(r.set_talk_over(next(2) == 0)),
                     2 if a.ears.is_none() => {
                         a.ears = Some((false, false, false));
                         a.apply(r.ears_ready(next(2) == 0));
@@ -699,7 +727,7 @@ mod tests {
                     assert!(ears_command ^ helper_gate, "not exactly one: {ctx}");
                 }
                 if a.talk_over {
-                    assert!(configured && helper_listens, "{ctx}");
+                    assert!(r.talk_over && helper_listens, "{ctx}");
                 }
             }
         }
