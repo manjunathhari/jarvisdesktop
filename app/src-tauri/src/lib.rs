@@ -250,6 +250,11 @@ fn announce_locally(app: &AppHandle, voice: &VoiceSlot, text: &str) {
 }
 
 fn say_aloud(app: &AppHandle, voice: &VoiceSlot, text: &str) {
+    // So the coordinator recognises this line's echo after a talk-over (R24). Before the
+    // runtime's handle is managed there is no coordinator to tell.
+    if let Some(jarvis) = app.try_state::<Handle>() {
+        jarvis.send(Event::SpokeLocally(text.to_string()));
+    }
     let _ = app.emit("jarvis://caption", text);
     let _ = speak_or_caption(app, voice, text);
 }

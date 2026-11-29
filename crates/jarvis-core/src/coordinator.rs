@@ -7,6 +7,7 @@ use crate::action::{Action, ModuleOutput};
 use crate::brain::{Role, Turn};
 use crate::screen::{PanelUpdate, ScreenState, ScreenView};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::time::Duration;
 
 pub const LISTEN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -83,6 +84,9 @@ pub enum Event {
     VideoFailed,
     /// George was stopped because someone spoke over him (the voice helper's `interrupted`).
     Interrupted,
+    /// George said this outside the coordinator (an announcement, an approval answer). Kept
+    /// only so that its echo is recognised; nothing else changes.
+    SpokeLocally(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -194,23 +198,61 @@ fn voice_words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether `heard` is George's own `spoken` words picked up by the microphone: `heard` has at
-/// least 2 words and at least 70% of them occur in `spoken` in the same order (the longest
-/// common subsequence of words, over the words in `heard`). Words as [`voice_words`] makes them.
-/// Cost: words(heard) × words(spoken) steps, one row of memory.
+/// Whether `heard` is George's own `spoken` words picked up by the microphone. Words as
+/// [`voice_words`] makes them.
+/// - No words: false.
+/// - One word: true when that word occurs anywhere in `spoken` (R23(b)).
+/// - Two or more (n): true when some run of at most n + 2 consecutive words of `spoken` has
+///   an in-order match (longest common subsequence) with `heard` of at least 70% of its n
+///   words (R23(a)). An echo is a near-verbatim stretch of what he said; a real request only
+///   shares scattered common words with it.
+///
+/// Cost: words are compared as small integer ids, and a run is only tried where it starts
+/// with a word of `heard` (a best run can always be moved to start at its first matched
+/// word, so this changes no result). At most words(spoken) × (n + 2) × n integer comparisons
+/// and one row of n + 1 counters: about 2.2 million for 600 words of `spoken` and 60 of
+/// `heard`, and usually far fewer.
 pub fn is_own_voice(heard: &str, spoken: &str) -> bool {
     let heard = voice_words(heard);
-    if heard.len() < 2 {
-        return false;
-    }
     let spoken = voice_words(spoken);
-    // row[j] = LCS of the spoken words seen so far and heard[..j].
-    let mut row = vec![0usize; heard.len() + 1];
-    for s in &spoken {
+    match heard.len() {
+        0 => false,
+        1 => spoken.contains(&heard[0]),
+        n => {
+            // Each distinct heard word gets an id; a spoken word not heard gets none.
+            let mut ids: HashMap<&str, u32> = HashMap::new();
+            let heard: Vec<u32> = heard
+                .iter()
+                .map(|w| {
+                    let next = ids.len() as u32;
+                    *ids.entry(w.as_str()).or_insert(next)
+                })
+                .collect();
+            let spoken: Vec<Option<u32>> = spoken
+                .iter()
+                .map(|w| ids.get(w.as_str()).copied())
+                .collect();
+            let span = n + 2;
+            let mut row = vec![0usize; n + 1];
+            (0..spoken.len())
+                .filter(|&start| spoken[start].is_some())
+                .any(|start| {
+                    let window = &spoken[start..(start + span).min(spoken.len())];
+                    lcs(window, &heard, &mut row) * 10 >= n * 7
+                })
+        }
+    }
+}
+
+/// Longest common subsequence of a run of spoken word ids (`None` matches nothing) and the
+/// heard ids; `row` is scratch of `heard.len() + 1`.
+fn lcs(window: &[Option<u32>], heard: &[u32], row: &mut [usize]) -> usize {
+    row.fill(0);
+    for x in window {
         let mut diagonal = 0;
-        for (j, h) in heard.iter().enumerate() {
+        for (j, y) in heard.iter().enumerate() {
             let above = row[j + 1];
-            row[j + 1] = if s == h {
+            row[j + 1] = if *x == Some(*y) {
                 diagonal + 1
             } else {
                 above.max(row[j])
@@ -218,7 +260,7 @@ pub fn is_own_voice(heard: &str, spoken: &str) -> bool {
             diagonal = above;
         }
     }
-    row[heard.len()] * 10 >= heard.len() * 7
+    row[heard.len()]
 }
 
 pub struct Coordinator {
@@ -409,6 +451,9 @@ impl Coordinator {
                     self.set_mode(Mode::Idle, &mut fx);
                 }
             }
+            // Only remembered, so its echo is recognised: no effect, and no mode, timer, turn,
+            // reset or disarm (R24).
+            Event::SpokeLocally(text) => self.remember_spoken(&text),
             Event::Interrupted => {
                 // Always: the voice helper moves on to its next turn on this stop.
                 self.own_voice_armed = true;
@@ -448,6 +493,12 @@ impl Coordinator {
 
     /// Every `Effect::Speak` goes through here, so `last_spoken` misses nothing George says.
     fn speak(&mut self, text: String, fx: &mut Vec<Effect>) {
+        self.remember_spoken(&text);
+        fx.push(Effect::Speak(text));
+    }
+
+    /// Append to `last_spoken`, keeping its last `OWN_VOICE_MEMORY_WORDS` words.
+    fn remember_spoken(&mut self, text: &str) {
         if !self.last_spoken.is_empty() {
             self.last_spoken.push(' ');
         }
@@ -461,7 +512,6 @@ impl Coordinator {
                 .collect::<Vec<_>>()
                 .join(" ");
         }
-        fx.push(Effect::Speak(text));
     }
 
     /// The talked-over turn is dropped: its number retired, its reply forgotten, George
@@ -1019,6 +1069,18 @@ mod tests {
 
     const REPLY: &str = "The old keeper climbed the long stairs every evening to light the lamp.";
 
+    /// A realistic reply of over 100 words. "what", "is", "the", "weather", "tomorrow", "open",
+    /// "first" and "article" all occur in it, but scattered.
+    const NEWS_REPLY: &str = "Here are this morning's top stories. The first is about the \
+        monsoon, which arrived in Kerala two days early and is expected to reach Bengaluru by \
+        the weekend. The weather office says heavy rain is likely along the coast, so fishermen \
+        have been told to stay in harbour. In business, the rupee opened stronger against the \
+        dollar after the central bank held interest rates steady. Markets open at nine fifteen, \
+        and analysts expect banking shares to lead. In sport, India named an unchanged squad \
+        for the second test, which starts tomorrow in Chennai. Finally, a new metro line will \
+        open to the public next month, linking Whitefield to the city centre. I have put each \
+        article on the screen; say a number to read one.";
+
     fn think_turn(fx: &[Effect]) -> Option<u64> {
         fx.iter().find_map(|e| match e {
             Effect::Think { turn, .. } => Some(*turn),
@@ -1382,6 +1444,31 @@ mod tests {
             ("Café Müller opens at nine.", "CAFÉ MÜLLER opens", true),
             // Nothing but punctuation is no words.
             (REPLY, "... !", false),
+            // R23(b): one word is George's own when he said it anywhere.
+            (REPLY, "lamp", true),
+            (REPLY, "Lamp!", true),
+            ("Goodbye for now, Manj.", "goodbye", true),
+            ("", "lamp", false),
+            // R23(a): the matched words must sit together. Request words scattered through a
+            // long reply are not an echo...
+            (NEWS_REPLY, "what is the weather tomorrow", false),
+            (NEWS_REPLY, "open the first article", false),
+            (NEWS_REPLY, "open the weather", false),
+            (NEWS_REPLY, "tell me more", false),
+            (NEWS_REPLY, "show me the news", false),
+            // ...but a stretch lifted from its middle is, also with one word misheard or one
+            // word missing.
+            (NEWS_REPLY, "analysts expect banking shares to lead", true),
+            (NEWS_REPLY, "analysts expect banking chairs to lead", true),
+            (NEWS_REPLY, "analysts expect shares to lead", true),
+            (NEWS_REPLY, "heavy rain is likely", true),
+            // A heard longer than spoken is fine (no panic), judged the same way.
+            (
+                "Good evening.",
+                "good evening manj how can i help you today please",
+                false,
+            ),
+            ("Good evening, Manj.", "good evening manj", true),
         ];
         for (spoken, heard, want) in table {
             assert_eq!(
@@ -1721,5 +1808,169 @@ mod tests {
             turn: 0,
         });
         assert_eq!(spoken(&fx), vec!["Here is today's news."]);
+    }
+
+    // ── fix round 1: words spoken outside the coordinator; R23 ───
+
+    #[test]
+    fn the_news_reply_is_long_enough() {
+        assert!(voice_words(NEWS_REPLY).len() >= 100);
+    }
+
+    #[test]
+    fn spoken_locally_in_follow_up_then_its_echo_is_dropped() {
+        let (mut c, _) = finished_turn();
+        assert!(c
+            .step(Event::SpokeLocally("Moved to the Recycle Bin.".into()))
+            .is_empty());
+        assert_eq!(c.mode(), Mode::FollowUp);
+        c.step(Event::Interrupted);
+        let fx = c.step(Event::Utterance("moved to the recycle bin".into()));
+        assert!(think_of(&fx).is_none(), "{fx:?}");
+        assert_eq!(dropped(&fx), 1);
+        assert_eq!(c.mode(), Mode::FollowUp);
+    }
+
+    #[test]
+    fn spoken_locally_in_idle_then_its_echo_is_dropped() {
+        let mut c = Coordinator::new("Manj");
+        assert!(c
+            .step(Event::SpokeLocally(
+                "The Board has a new headline: monsoon arrives early.".into()
+            ))
+            .is_empty());
+        c.step(Event::Interrupted);
+        let fx = c.step(Event::Utterance(
+            "a new headline monsoon arrives early".into(),
+        ));
+        assert!(think_of(&fx).is_none(), "{fx:?}");
+        assert_eq!(dropped(&fx), 1);
+        assert_eq!(c.mode(), Mode::Idle);
+    }
+
+    #[test]
+    fn a_new_request_still_resets_what_was_spoken_locally() {
+        let mut c = Coordinator::new("Manj");
+        c.step(Event::SpokeLocally("Moved to the Recycle Bin.".into()));
+        c.step(Event::Utterance("what time is it".into()));
+        c.step(Event::BrainDone { turn: 1 });
+        c.step(Event::Interrupted);
+        let fx = c.step(Event::Utterance("moved to the recycle bin".into()));
+        assert_eq!(dropped(&fx), 0);
+        assert_eq!(think_turn(&fx), Some(2));
+    }
+
+    #[test]
+    fn spoken_locally_never_produces_a_speak_and_changes_nothing() {
+        let line = || Event::SpokeLocally("Moved to the Recycle Bin.".into());
+        // Every mode: no effect at all, no mode change.
+        let mut c = Coordinator::new("Manj");
+        assert!(c.step(line()).is_empty());
+        assert_eq!(c.mode(), Mode::Idle);
+        c.step(Event::Wake { hour: 9 });
+        assert!(c.step(line()).is_empty());
+        assert_eq!(c.mode(), Mode::Listening);
+        let (mut c, id) = finished_turn();
+        assert!(c.step(line()).is_empty());
+        assert_eq!(c.mode(), Mode::FollowUp);
+        c.step(Event::Timeout {
+            timer: Timer::FollowUp,
+            id,
+        });
+        assert_eq!(c.mode(), Mode::Idle, "the follow-up timer was not replaced");
+        let mut c = Coordinator::new("Manj");
+        c.step(Event::Utterance("stop listening".into()));
+        assert!(c.step(line()).is_empty());
+        assert_eq!(c.mode(), Mode::MicOff);
+
+        // Thinking: the turn stays current.
+        let mut c = mid_reply();
+        assert!(c.step(line()).is_empty());
+        assert_eq!(c.mode(), Mode::Thinking);
+        assert_eq!(
+            spoken(&c.step(Event::BrainSpeech {
+                turn: 1,
+                text: "The end.".into()
+            })),
+            vec!["The end."]
+        );
+
+        // It neither disarms the check nor resets what George said before it.
+        let mut c = mid_reply();
+        c.step(Event::BrainDone { turn: 1 });
+        c.step(Event::Interrupted);
+        c.step(line());
+        let fx = c.step(Event::Utterance(
+            "climbed the long stairs every evening".into(),
+        ));
+        assert_eq!(dropped(&fx), 1);
+    }
+
+    #[test]
+    fn a_one_word_echo_after_an_interruption_is_dropped() {
+        let mut c = mid_reply();
+        c.step(Event::BrainDone { turn: 1 });
+        c.step(Event::Interrupted);
+        let fx = c.step(Event::Utterance("Lamp.".into()));
+        assert!(think_of(&fx).is_none(), "{fx:?}");
+        assert_eq!(dropped(&fx), 1);
+    }
+
+    #[test]
+    fn stop_after_an_interruption_is_still_the_command_when_george_did_not_say_it() {
+        let mut c = mid_reply();
+        c.step(Event::BrainDone { turn: 1 });
+        c.step(Event::Interrupted);
+        let fx = c.step(Event::Utterance("stop".into()));
+        assert_eq!(dropped(&fx), 0);
+        assert!(fx.contains(&Effect::Heard("stop".into())));
+        assert!(fx.contains(&Effect::StopSpeaking));
+        assert!(think_of(&fx).is_none());
+        assert_eq!(c.mode(), Mode::FollowUp);
+    }
+
+    #[test]
+    fn an_echoed_goodbye_that_george_said_is_dropped_and_does_not_quit() {
+        let mut c = Coordinator::new("Manj");
+        c.step(Event::Utterance("thanks, that's all".into()));
+        c.step(Event::BrainSpeech {
+            turn: 1,
+            text: "Goodbye for now, Manj.".into(),
+        });
+        c.step(Event::BrainDone { turn: 1 });
+        c.step(Event::Interrupted);
+        let fx = c.step(Event::Utterance("goodbye".into()));
+        assert_eq!(dropped(&fx), 1);
+        assert!(!fx.contains(&Effect::Quit), "{fx:?}");
+        assert!(spoken(&fx).is_empty());
+    }
+
+    #[test]
+    fn without_an_interruption_one_word_goes_through_as_today() {
+        let mut c = mid_reply();
+        c.step(Event::BrainDone { turn: 1 });
+        let fx = c.step(Event::Utterance("lamp".into()));
+        assert_eq!(dropped(&fx), 0);
+        assert_eq!(think_turn(&fx), Some(2));
+    }
+
+    #[test]
+    fn a_follow_up_question_over_a_long_reply_is_taken() {
+        for request in [
+            "what is the weather tomorrow",
+            "open the first article",
+            "open the weather",
+        ] {
+            let mut c = Coordinator::new("Manj");
+            c.step(Event::Utterance("bring me the news".into()));
+            c.step(Event::BrainSpeech {
+                turn: 1,
+                text: NEWS_REPLY.into(),
+            });
+            c.step(Event::Interrupted);
+            let fx = c.step(Event::Utterance(request.into()));
+            assert_eq!(dropped(&fx), 0, "{request}");
+            assert_eq!(think_turn(&fx), Some(2), "{request}");
+        }
     }
 }
