@@ -162,7 +162,8 @@ class ConfirmedSpeechStart(BaseUserTurnStartStrategy):
     does, unless George is speaking. Then (the talk-over rule):
 
     1. dip George (if `duck_on_speech`) and send `user_speaking on`;
-    2. if the speech is still going `barge_in_after_ms` later: fade George out over
+    2. if the speech is still going `barge_in_after_ms` later (of microphone sound, which is
+       time as the microphone delivers it): fade George out over
        `stop_fade_ms`, stop him (`barge_in`: the path `stop` takes, then `interrupted {turn}`),
        and start the turn. The recogniser's segment began at the detector's start, with its
        pre-roll, so the first word is in the turn;
@@ -201,8 +202,12 @@ class ConfirmedSpeechStart(BaseUserTurnStartStrategy):
         self._closing = closing
         self._clock = clock
         self._state = _State.IDLE
-        self._since = 0.0  # when the speech over George was detected
-        self._fade_until = 0.0
+        self._since = 0.0  # when the speech over George was detected (for the logs)
+        # Microphone audio heard since then, and since the stop-fade began, in ms. The decision
+        # and the fade are timed by the sound itself, so a late or bunched frame cannot move
+        # them against what the detector heard.
+        self._heard_ms = 0.0
+        self._fade_from_ms = 0.0
         self._starts = 0  # detector starts seen: the recogniser numbers its segments the same
         self._segment = 0  # the segment of the speech under decision
         self.stats = {"dips": 0, "false_alarms": 0, "interruptions": 0, "quiet_starts": 0}
@@ -227,12 +232,16 @@ class ConfirmedSpeechStart(BaseUserTurnStartStrategy):
             elif self._state is _State.FADING:
                 await self._commit()  # confirmed speech, stopped during the fade: go on at once
         elif isinstance(frame, InputAudioRawFrame) and self._state is not _State.IDLE:
-            now = self._clock()
-            if self._state is _State.DIPPED and now - self._since >= self._barge_in_secs:
+            rate = (frame.sample_rate or 16000) * max(1, frame.num_channels)
+            self._heard_ms += len(frame.audio) / 2 / rate * 1000
+            if self._state is _State.DIPPED and self._heard_ms >= self._settings.barge_in_after_ms:
                 self._state = _State.DECIDING
             if self._state is _State.DECIDING and self._detector_hears_speech():
-                await self._confirm(now)
-            elif self._state is _State.FADING and now >= self._fade_until:
+                await self._confirm()
+            elif (
+                self._state is _State.FADING
+                and self._heard_ms - self._fade_from_ms >= self._settings.stop_fade_ms
+            ):
                 await self._commit()
 
     async def cancel(self) -> None:
@@ -246,10 +255,6 @@ class ConfirmedSpeechStart(BaseUserTurnStartStrategy):
     async def cleanup(self):
         await super().cleanup()
         self._state = _State.IDLE
-
-    @property
-    def _barge_in_secs(self) -> float:
-        return self._settings.barge_in_after_ms / 1000
 
     def _detector_hears_speech(self) -> bool:
         # The analyzer's own state, updated by the frame being processed (the VAD controller
@@ -265,6 +270,7 @@ class ConfirmedSpeechStart(BaseUserTurnStartStrategy):
             return
         self._state = _State.DIPPED
         self._since = self._clock()
+        self._heard_ms = 0.0
         self._segment = self._starts
         self.stats["dips"] += 1
         if self._settings.duck_on_speech:
@@ -272,7 +278,7 @@ class ConfirmedSpeechStart(BaseUserTurnStartStrategy):
         self._user_speaking(True)
         logger.info("talk-over: speech while George speaks; deciding")
 
-    async def _confirm(self, now: float) -> None:
+    async def _confirm(self) -> None:
         if not self._voice.speaking():
             await self._commit()  # he has gone quiet meanwhile: nothing to stop
             return
@@ -281,9 +287,9 @@ class ConfirmedSpeechStart(BaseUserTurnStartStrategy):
             await self._commit()
             return
         self._state = _State.FADING
-        self._fade_until = now + self._settings.stop_fade_ms / 1000
-        took = int((now - self._since) * 1000)
-        logger.info(f"talk-over: speech still going after {took} ms; fading George out")
+        self._fade_from_ms = self._heard_ms
+        heard = int(self._heard_ms)
+        logger.info(f"talk-over: speech still going after {heard} ms of sound; fading George out")
 
     async def _commit(self) -> None:
         self._state = _State.IDLE
