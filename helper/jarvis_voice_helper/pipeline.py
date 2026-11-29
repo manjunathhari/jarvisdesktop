@@ -24,6 +24,7 @@ from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.workers.runner import WorkerRunner
 
+from jarvis_voice_helper.gain import Gain
 from jarvis_voice_helper.protocol import (
     ModelMissing,
     NoInputDevice,
@@ -223,6 +224,21 @@ def null_output(settings: Settings) -> FrameProcessor:
     return NullOutputTransport()
 
 
+def with_gain(output: FrameProcessor, gain: Gain) -> FrameProcessor:
+    """Scale every chunk by `gain` as it is handed to the device: in the output's own
+    `write_audio_frame`, after Pipecat's queue and chunking, so a change of gain is heard at the
+    next chunk (a processor earlier in the pipeline is too early: a whole sentence is already
+    queued in the output). Works for any output transport; the speaker wraps its sink with it."""
+    write = output.write_audio_frame
+
+    async def write_audio_frame(frame: Any) -> bool:
+        frame.audio = gain.apply(frame.audio)
+        return await write(frame)
+
+    output.write_audio_frame = write_audio_frame  # type: ignore[method-assign]
+    return output
+
+
 def local_input(settings: Settings, params: Any) -> FrameProcessor:
     """The microphone, opened once here and kept open. PyAudio is imported here."""
     from jarvis_voice_helper.hearing import SAMPLE_RATE as HEARING_RATE
@@ -293,6 +309,7 @@ class PipecatSpeaker:
         self._turn_started: int | None = None  # the turn whose first speakable `say` was seen
         self._reporter = Reporter(on_speaking)
         self._watch = SilenceWatch()
+        self._gain = Gain(SAMPLE_RATE)  # on everything George says, applied at the device
         self._tts_factory = tts_factory
         self._sink_factory = sink_factory
         self._input_factory = input_factory
@@ -330,7 +347,7 @@ class PipecatSpeaker:
                 settings, self._on_heard, self._on_user_speaking, **self._hearing_factories
             )
         tts = self._tts_factory(settings)
-        sink = self._sink_factory(settings)
+        sink = with_gain(self._sink_factory(settings), self._gain)
         source = None
         if hearing is not None:
             try:

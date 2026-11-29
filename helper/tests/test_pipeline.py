@@ -816,3 +816,73 @@ async def test_stop_drops_a_second_piece_that_has_not_started():
     finally:
         logger.remove(sink_id)
     assert not any(m.record["message"].startswith("unspoken piece") for m in records)
+
+
+# --- the gain on the voice, at the sound device --------------------------------------------------
+
+
+def _peak(audio: bytes) -> int:
+    return max((abs(v) for v in struct.unpack(f"<{len(audio) // 2}h", audio)), default=0)
+
+
+async def test_the_gain_is_applied_in_the_local_outputs_write_to_the_device(monkeypatch):
+    from jarvis_voice_helper.gain import Gain
+    from jarvis_voice_helper.pipeline import local_output, with_gain
+
+    written = []
+
+    class FakePyAudio:
+        def open(self, **_kwargs):
+            return types.SimpleNamespace(close=lambda: None)
+
+        def terminate(self):
+            pass
+
+    fake = types.ModuleType("pyaudio")
+    fake.PyAudio = FakePyAudio
+    fake.paInt16 = 8
+    monkeypatch.setitem(sys.modules, "pyaudio", fake)
+    try:
+        gain = Gain(RATE)
+        out = with_gain(local_output(SETTINGS), gain)
+        out._out_stream = types.SimpleNamespace(write=written.append)  # what setup() opens
+        out.get_event_loop = asyncio.get_running_loop  # what the pipeline's setup gives it
+        gain.set_target(0.5, 0)
+        audio = struct.pack("<4h", 10000, -10000, 32767, -32768)
+        assert await out.write_audio_frame(OutputAudioRawFrame(audio, RATE, 1))
+        assert written == [struct.pack("<4h", 5000, -5000, 16384, -16384)]
+    finally:
+        sys.modules.pop("pipecat.transports.local.audio", None)
+
+
+async def test_the_gain_is_applied_in_the_null_outputs_write():
+    from jarvis_voice_helper.gain import Gain
+    from jarvis_voice_helper.pipeline import null_output, with_gain
+
+    gain = Gain(RATE)
+    out = with_gain(null_output(SETTINGS), gain)
+    gain.set_target(0.0, 0)
+    frame = OutputAudioRawFrame(struct.pack("<2h", 9000, -9000), RATE, 1)
+    assert await out.write_audio_frame(frame)
+    assert frame.audio == bytes(4)  # what the (absent) device would have been given
+
+
+async def test_the_speaker_puts_one_gain_on_its_output_and_leaves_the_sound_alone_at_one():
+    events = []
+    sink = CollectingSink()
+    speaker = PipecatSpeaker(
+        lambda on, turn: events.append((on, turn)),
+        tts_factory=lambda _settings: FakeTTS(seconds=1.0),
+        sink_factory=lambda _settings: sink,
+    )
+    await speaker.start(SETTINGS)
+    try:
+        await speaker.say(1, "One long sentence.")
+        await wait_for(lambda: len(sink.chunks) >= 3)
+        speaker._gain.set_target(0.5, 0)  # in the middle of the sentence
+        mark = len(sink.chunks)
+        await wait_for(lambda: (False, 1) in events)
+    finally:
+        await speaker.close()
+    assert {_peak(a) for _, a in sink.chunks[:2]} == {LEVELS[0]}  # untouched at 1.0
+    assert {_peak(a) for _, a in sink.chunks[mark + 1 :]} == {LEVELS[0] // 2}
