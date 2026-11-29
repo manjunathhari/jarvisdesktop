@@ -31,11 +31,13 @@ from jarvis_voice_helper.protocol import (
     NoOutputDevice,
     Settings,
 )
+from jarvis_voice_helper.talkover import Voice
 from jarvis_voice_helper.text import speakable, split_first_chunk
 
 OnSpeaking = Callable[[bool, int], None]
 OnHeard = Callable[[str], None]
 OnUserSpeaking = Callable[[bool], None]
+OnInterrupted = Callable[[int], None]
 InputFactory = Callable[[Settings, Any], FrameProcessor]  # (settings, TransportParams)
 
 SAMPLE_RATE = 24000  # Kokoro's native rate
@@ -224,11 +226,16 @@ def null_output(settings: Settings) -> FrameProcessor:
     return NullOutputTransport()
 
 
-def with_gain(output: FrameProcessor, gain: Gain) -> FrameProcessor:
+def with_gain(output: FrameProcessor, gain: Gain, voice: Voice | None = None) -> FrameProcessor:
     """Scale every chunk by `gain` as it is handed to the device: in the output's own
     `write_audio_frame`, after Pipecat's queue and chunking, so a change of gain is heard at the
     next chunk (a processor earlier in the pipeline is too early: a whole sentence is already
-    queued in the output). Works for any output transport; the speaker wraps its sink with it."""
+    queued in the output). Works for any output transport; the speaker wraps its sink with it.
+
+    With `voice`, the output's own speaking and interruption frames are reported to it as the
+    output sends them on: its started frame goes out before the first chunk of a sound is
+    written, its stopped frame after an interruption has cleared its queue.
+    """
     write = output.write_audio_frame
 
     async def write_audio_frame(frame: Any) -> bool:
@@ -236,6 +243,20 @@ def with_gain(output: FrameProcessor, gain: Gain) -> FrameProcessor:
         return await write(frame)
 
     output.write_audio_frame = write_audio_frame  # type: ignore[method-assign]
+    if voice is not None:
+        push = output.push_frame
+
+        async def push_frame(frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
+            if direction == FrameDirection.UPSTREAM:
+                if isinstance(frame, BotStartedSpeakingFrame):
+                    voice.started()
+                elif isinstance(frame, BotStoppedSpeakingFrame):
+                    voice.stopped()
+            elif isinstance(frame, InterruptionFrame):
+                voice.interrupted()
+            await push(frame, direction)
+
+        output.push_frame = push_frame  # type: ignore[method-assign]
     return output
 
 
@@ -294,6 +315,7 @@ class PipecatSpeaker:
         *,
         on_heard: OnHeard | None = None,
         on_user_speaking: OnUserSpeaking | None = None,
+        on_interrupted: OnInterrupted | None = None,
         tts_factory: Callable[[Settings], FrameProcessor] = kokoro_tts,
         sink_factory: Callable[[Settings], FrameProcessor] = local_output,
         input_factory: InputFactory = local_input,
@@ -310,6 +332,12 @@ class PipecatSpeaker:
         self._reporter = Reporter(on_speaking)
         self._watch = SilenceWatch()
         self._gain = Gain(SAMPLE_RATE)  # on everything George says, applied at the device
+        # What talk-over knows of his voice, from the output.
+        self._voice = Voice(self._gain, turn=lambda: self._reporter.turn)
+        self._interrupted_turn: int | None = None  # its later `say`s are dropped (R13)
+        # Called with the turn George was speaking when talk-over stopped him (`interrupted`).
+        # main.run sets it after construction.
+        self.on_interrupted: OnInterrupted = on_interrupted or (lambda _turn: None)
         self._tts_factory = tts_factory
         self._sink_factory = sink_factory
         self._input_factory = input_factory
@@ -344,10 +372,15 @@ class PipecatSpeaker:
 
             # Whisper first: a missing model fails before any audio device is opened.
             hearing = ears.build_input(
-                settings, self._on_heard, self._on_user_speaking, **self._hearing_factories
+                settings,
+                self._on_heard,
+                self._on_user_speaking,
+                voice=self._voice,
+                barge_in=self._talked_over,
+                **self._hearing_factories,
             )
         tts = self._tts_factory(settings)
-        sink = with_gain(self._sink_factory(settings), self._gain)
+        sink = with_gain(self._sink_factory(settings), self._gain, self._voice)
         source = None
         if hearing is not None:
             try:
@@ -409,6 +442,8 @@ class PipecatSpeaker:
     async def say(self, turn: int, text: str) -> None:
         if self._worker is None or not speakable(text):
             return  # nothing to say: the voice would make no sound and its queue would wait
+        if turn == self._interrupted_turn:
+            return  # the rest of a reply the person talked over: never spoken over them
         self._reporter.turn = turn
         pieces = [text]
         if turn != self._turn_started:  # the first speakable say of this turn
@@ -428,6 +463,15 @@ class PipecatSpeaker:
         if self._worker is not None:
             self._watch.forget()
             await self._queue(InterruptionFrame())
+
+    async def _talked_over(self) -> None:
+        """Talk-over stops George: exactly as `stop` does, then `interrupted` with the turn he
+        was speaking. The output then reports `speaking off` for it, as after `stop`."""
+        turn = self._reporter.turn
+        self._interrupted_turn = turn
+        await self.stop()
+        logger.info(f"talked over: turn {turn} stopped")
+        self.on_interrupted(turn)
 
     async def close(self) -> None:
         worker, task = self._worker, self._runner_task

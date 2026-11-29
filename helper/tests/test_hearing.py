@@ -28,7 +28,7 @@ from pipecat.frames.frames import (
     TranscriptionFrame,
 )
 from pipecat.services.stt_service import SegmentedSTTService
-from test_pipeline import CollectingSink, FakeTTS
+from test_pipeline import LEVELS, CollectingSink, FakeTTS
 
 from jarvis_voice_helper import hearing
 from jarvis_voice_helper.pipeline import PipecatSpeaker
@@ -79,6 +79,7 @@ class ScriptedRecogniser(SegmentedSTTService):
         super().__init__(ttfs_p99_latency=0.3, **kwargs)
         self.words = WORDS if words is None else words
         self.segments: list[int] = []  # peak of each segment transcribed
+        self.audio: list[bytes] = []  # each segment transcribed, as given
         self.audio_frames = 0
 
     @property
@@ -95,6 +96,7 @@ class ScriptedRecogniser(SegmentedSTTService):
     async def run_stt(self, audio):
         level = peak(audio)
         self.segments.append(level)
+        self.audio.append(audio)
         text = next((w for lv, w in sorted(self.words.items()) if abs(lv - level) < 1000), "")
         # The real Whisper service logs what it heard at DEBUG, as Pipecat; do the same.
         logger.patch(lambda r: r.update(name="pipecat.services.whisper.stt")).debug(
@@ -304,8 +306,7 @@ async def test_the_context_frame_never_reaches_the_voice():
 
 
 async def test_speech_while_george_speaks_is_ignored_without_talk_over():
-    # talk_over.enabled is true here and must make no difference in this task.
-    settings = settings_with(talk_over=TalkOverSettings(enabled=True))
+    settings = settings_with(talk_over=TalkOverSettings(enabled=False))
     rig = await Rig(tts=FakeTTS(seconds=1.5)).start(settings)
     try:
         await rig.speaker.say(1, "A long sentence.")
@@ -379,6 +380,421 @@ async def test_stop_still_silences_george_while_listening():
         assert time.monotonic() - began < 0.5
         await rig.speaker.say(2, "Again.")
         await wait_for(lambda: rig.of("speaking").count(True) == 2, timeout=5)
+    finally:
+        await rig.speaker.close()
+
+
+# --- talk-over --------------------------------------------------------------------------------
+#
+# Timings, with the fake VAD: speech is detected after 8 x 32 ms = 256 ms of sound (rule 1, the
+# dip), the decision falls barge_in_after_ms after that, and a stop is confirmed after 6 quiet
+# frames (192 ms) plus up to one frame of alignment. Each test states the margin it relies on.
+
+FULL = set(LEVELS)  # FakeTTS levels at gain 1.0; a dipped or fading chunk has none of these peaks
+
+
+def talk_over(**overrides) -> TalkOverSettings:
+    return TalkOverSettings(**{"enabled": True, **overrides})
+
+
+class TalkRig(Rig):
+    """A Rig that also records every gain target and every `interrupted`, with their times."""
+
+    def __init__(self, tts=None, words=None):
+        super().__init__(tts=tts, words=words)
+        self.targets: list[tuple[float, int, float]] = []  # (level, fade_ms, when)
+        self.interrupted_at: list[float] = []
+        gain = self.speaker._gain
+        set_target = gain.set_target
+
+        def recording(level, fade_ms):
+            self.targets.append((level, fade_ms, time.monotonic()))
+            set_target(level, fade_ms)
+
+        gain.set_target = recording
+
+        def on_interrupted(turn):
+            self.interrupted_at.append(time.monotonic())
+            self.events.append(("interrupted", turn))
+
+        self.speaker.on_interrupted = on_interrupted
+
+    def levels(self) -> list[float]:
+        return [level for level, _, _ in self.targets]
+
+    def target_at(self, level: float) -> float:
+        return next(when for lv, _, when in self.targets if lv == level)
+
+    def peaks_after(self, when: float) -> list[int]:
+        return [peak(a) for t, a in self.sink.chunks if t > when]
+
+    async def george_starts(self, turn: int, *texts: str) -> float:
+        for text in texts:
+            await self.speaker.say(turn, text)
+        await wait_for(lambda: True in self.of("speaking"))
+        return time.monotonic()
+
+    async def next_reply_is_at_full_volume(self, turn: int) -> None:
+        """George's next reply is never dipped: every chunk of it is at its full level."""
+        await wait_for(lambda: self.of("speaking").count(True) == self.of("speaking").count(False))
+        mark = time.monotonic()
+        await self.speaker.say(turn, "Next reply.")
+        before = self.of("speaking").count(False)
+        await wait_for(lambda: self.of("speaking").count(False) > before, timeout=5)
+        played = [p for p in self.peaks_after(mark) if p]
+        assert played and set(played) <= FULL, played
+        assert self.speaker._gain.level() == 1.0
+
+
+def balanced(values: list[bool]) -> bool:
+    """on/off strictly alternating, starting with on, ending with off."""
+    return values == [True, False] * (len(values) // 2)
+
+
+async def test_long_speech_over_george_dips_then_stops_him():
+    # No pre-roll: the recogniser's buffer keeps only the vad_min_speech_ms (250 ms) before the
+    # detector's start, so a segment begun at the interruption (about 620 ms in) could not reach
+    # back to the first word (level 4000, the first 300 ms).
+    settings = settings_with(listen_settings(vad_pre_roll_ms=0), talk_over())
+    rig = await TalkRig(tts=FakeTTS(seconds=3.0)).start(settings)
+    try:
+        await rig.george_starts(7, "A long sentence.")
+        await asyncio.sleep(0.2)
+        began = time.monotonic()
+        await rig.play(tone(300, 4000) + tone(1200, 12000) + quiet(300))
+        await wait_for(lambda: rig.heard(), timeout=5)
+        await asyncio.sleep(0.3)
+        assert rig.levels() == [0.3, 0.0, 1.0]
+        assert [fade for _, fade, _ in rig.targets] == [80, 60, 0]
+        assert rig.of("interrupted") == [7]
+        assert rig.heard() == ["fresh words"]
+        assert rig.of("speaking") == [True, False] and rig.of("user_speaking") == [True, False]
+        kinds = [e[0] for e in rig.events if e[0] != "speaking"]
+        assert kinds == ["user_speaking", "interrupted", "heard", "user_speaking"]
+        # Dip at about 256 ms, stop at about 620 ms: the speech goes on to 1,500 ms, so either
+        # moment may be about 800 ms late and the order above still holds.
+        assert rig.target_at(0.0) - began < 1.4
+        assert not [p for p in rig.peaks_after(rig.interrupted_at[0] + 0.1) if p]  # silent
+        # One segment, covering the first word: about 294 ms of level 4000 (all but the frame
+        # the detector may lag); 200 ms are required, so the margin is about 94 ms.
+        assert len(rig.recogniser.audio) == 1
+        first_word = sum(
+            1
+            for v in struct.unpack(
+                f"<{len(rig.recogniser.audio[0]) // 2}h", rig.recogniser.audio[0]
+            )
+            if abs(v) == 4000
+        )
+        assert first_word >= RATE * 200 // 1000
+    finally:
+        await rig.speaker.close()
+
+
+async def test_a_cough_dips_and_recovers_and_stops_nothing():
+    rig = await TalkRig(tts=FakeTTS(seconds=1.0)).start(settings_with(talk_over=talk_over()))
+    try:
+        await rig.george_starts(3, "First sentence.", "Second sentence.")
+        await asyncio.sleep(0.2)
+        # 400 ms of sound: detected at about 256 ms; the decision falls at about 556 ms, when the
+        # detector is inside its run of silence (from about 432 ms) and before it confirms the
+        # stop (about 624 ms): it waits for that verdict (R14). A plain "has it stopped yet?" at
+        # 556 ms would stop George. Margin: the sound would have to run about 124 ms longer.
+        await rig.play(tone(400, 12000) + quiet(600))
+        # Two pieces: the output reports off and on between them (zero-length).
+        await wait_for(lambda: rig.of("speaking") == [True, False] * 2, timeout=5)
+        await asyncio.sleep(0.2)
+        assert rig.levels() == [0.3, 1.0]
+        assert [fade for _, fade, _ in rig.targets] == [80, 250]
+        assert rig.of("interrupted") == []
+        assert rig.heard() == [] and rig.of("user_speaking") == [True, False]
+        # Both sentences played to the end, the second at full volume once recovered.
+        assert LEVELS[1] in [peak(a) for _, a in rig.sink.chunks]
+        played = sum(len(a) for _, a in rig.sink.chunks) / 2 / 24000
+        assert played >= 1.9
+        # The cough was never handed to the recogniser (nothing of it can reach a later turn).
+        assert rig.recogniser.segments == [] and rig.recogniser.skipped_segments == 1
+        await rig.next_reply_is_at_full_volume(4)
+    finally:
+        await rig.speaker.close()
+
+
+async def test_without_talk_over_enabled_nothing_dips():
+    rig = await TalkRig(tts=FakeTTS(seconds=1.5)).start(settings_with())  # enabled false
+    try:
+        await rig.george_starts(1, "A long sentence.")
+        await asyncio.sleep(0.2)
+        await rig.play(tone(700, 12000))
+        await wait_for(lambda: False in rig.of("speaking"), timeout=5)
+        await asyncio.sleep(0.4)
+        assert rig.targets == [] and rig.of("interrupted") == []
+        assert {peak(a) for _, a in rig.sink.chunks} == {LEVELS[0]}
+        assert rig.heard() == [] and rig.of("user_speaking") == []
+        assert rig.recogniser.segments == []
+    finally:
+        await rig.speaker.close()
+
+
+async def test_speech_when_george_is_silent_starts_a_turn_at_once():
+    rig = await TalkRig().start(settings_with(talk_over=talk_over()))
+    try:
+        began = time.monotonic()
+        rig.mic.play(tone(500, 12000) + quiet(300))
+        await wait_for(lambda: rig.of("user_speaking") == [True], timeout=5)
+        took = time.monotonic() - began
+        # Detected at about 256 ms; waiting for the barge-in decision would make it 556 ms or
+        # more. 450 ms leaves about 190 ms for lateness and 100 ms against a wrong wait.
+        assert took < 0.45
+        await wait_for(lambda: rig.heard(), timeout=5)
+        await asyncio.sleep(0.2)
+        assert rig.heard() == ["fresh words"] and rig.of("user_speaking") == [True, False]
+        assert rig.targets == [] and rig.of("interrupted") == []
+    finally:
+        await rig.speaker.close()
+
+
+async def test_duck_off_still_interrupts():
+    settings = settings_with(talk_over=talk_over(duck_on_speech=False))
+    rig = await TalkRig(tts=FakeTTS(seconds=3.0)).start(settings)
+    try:
+        await rig.george_starts(2, "A long sentence.")
+        await asyncio.sleep(0.2)
+        await rig.play(tone(1200, 12000) + quiet(300))
+        await wait_for(lambda: rig.heard(), timeout=5)
+        await asyncio.sleep(0.2)
+        assert rig.levels() == [0.0, 1.0]
+        assert rig.of("interrupted") == [2] and rig.heard() == ["fresh words"]
+        assert rig.of("speaking") == [True, False] and rig.of("user_speaking") == [True, False]
+    finally:
+        await rig.speaker.close()
+
+
+async def test_a_pause_at_the_decision_waits_for_the_detectors_verdict(monkeypatch):
+    # stop_secs 0.5 makes the detector's run of silence long enough to aim at: 400 ms of speech,
+    # a 400 ms pause (the detector would need 512 ms to confirm a stop), then speech again.
+    monkeypatch.setattr(hearing, "VAD_STOP_SECS", 0.5)
+    settings = settings_with(talk_over=talk_over(barge_in_after_ms=350))
+    rig = await TalkRig(tts=FakeTTS(seconds=3.0)).start(settings)
+    try:
+        await rig.george_starts(5, "A long sentence.")
+        await asyncio.sleep(0.2)
+        began = time.monotonic()
+        await rig.play(tone(400, 12000) + quiet(400) + tone(900, 12000) + quiet(800))
+        await wait_for(lambda: rig.heard(), timeout=5)
+        await asyncio.sleep(0.2)
+        assert rig.levels() == [0.3, 0.0, 1.0] and rig.of("interrupted") == [5]
+        # The decision falls at about 606 ms, inside the pause: it waits until the speech
+        # resumes (about 832 ms). 720 ms is about 114 ms after the one and 112 ms before the other.
+        assert rig.target_at(0.0) - began > 0.72
+        assert rig.heard() == ["fresh words"]
+        assert rig.of("user_speaking") == [True, False]
+    finally:
+        await rig.speaker.close()
+
+
+async def test_speech_confirmed_after_george_has_finished_interrupts_nothing():
+    settings = settings_with(talk_over=talk_over(barge_in_after_ms=700))
+    rig = await TalkRig(tts=FakeTTS(seconds=0.6)).start(settings)
+    try:
+        await rig.george_starts(9, "Short one.")
+        await asyncio.sleep(0.15)
+        # Detected at about 406 ms into George (he plays 600 ms, then the 250 ms tail): rule 1,
+        # with about 190 ms to spare. Decided at about 1,106 ms, about 256 ms after his tail.
+        await rig.play(tone(1500, 12000) + quiet(300))
+        await wait_for(lambda: rig.heard(), timeout=5)
+        await asyncio.sleep(0.2)
+        assert rig.levels() == [0.3, 1.0]
+        assert rig.of("interrupted") == []  # nothing was interrupted
+        assert rig.heard() == ["fresh words"] and rig.of("user_speaking") == [True, False]
+        assert rig.of("speaking") == [True, False]
+        await rig.next_reply_is_at_full_volume(10)
+    finally:
+        await rig.speaker.close()
+
+
+async def test_after_interrupted_a_late_say_of_that_turn_is_dropped_and_the_next_turn_plays():
+    rig = await TalkRig(tts=FakeTTS(seconds=3.0)).start(settings_with(talk_over=talk_over()))
+    try:
+        await rig.george_starts(4, "A long sentence.")
+        await asyncio.sleep(0.2)
+        await rig.play(tone(1000, 12000) + quiet(300))
+        await wait_for(lambda: rig.heard(), timeout=5)
+        assert rig.of("interrupted") == [4]
+        await rig.speaker.say(4, "A late sentence of the talked-over reply.")
+        await asyncio.sleep(0.5)
+        assert rig.of("speaking") == [True, False]  # dropped: never spoken over the person
+        await rig.next_reply_is_at_full_volume(5)
+        assert rig.of("speaking") == [True, False, True, False]
+        assert rig.of("interrupted") == [4]
+    finally:
+        await rig.speaker.close()
+
+
+async def test_without_resume_the_dip_stays_for_the_rest_of_the_reply_only():
+    settings = settings_with(talk_over=talk_over(resume_if_false_alarm=False))
+    rig = await TalkRig(tts=FakeTTS(seconds=1.0)).start(settings)
+    try:
+        await rig.george_starts(1, "First sentence.", "Second sentence.")
+        await asyncio.sleep(0.2)
+        await rig.play(tone(400, 12000) + quiet(400))  # a cough, as above
+        await wait_for(lambda: rig.of("speaking") == [True, False] * 2, timeout=5)
+        assert rig.levels() == [0.3] and rig.of("interrupted") == []
+        assert rig.of("user_speaking") == [True, False]
+        second = [peak(a) for _, a in rig.sink.chunks if peak(a) in (LEVELS[1], 1800)]
+        assert second and set(second) == {1800}  # the second sentence stayed at 0.3
+        await rig.next_reply_is_at_full_volume(2)
+        assert rig.levels() == [0.3, 1.0]
+    finally:
+        await rig.speaker.close()
+
+
+async def test_a_stop_from_the_app_during_the_stop_fade_silences_at_once():
+    settings = settings_with(talk_over=talk_over(stop_fade_ms=500))
+    rig = await TalkRig(tts=FakeTTS(seconds=3.0)).start(settings)
+    try:
+        await rig.george_starts(6, "A long sentence.")
+        await asyncio.sleep(0.2)
+        rig.mic.play(tone(1500, 12000) + quiet(300))
+        await wait_for(lambda: 0.0 in rig.levels(), timeout=5)
+        stopped_at = time.monotonic()
+        await rig.speaker.stop()  # 500 ms of fade left: the app's stop comes first
+        await wait_for(lambda: rig.of("speaking") == [True, False], timeout=2)
+        assert time.monotonic() - stopped_at < 0.5
+        await wait_for(lambda: rig.heard(), timeout=5)
+        await asyncio.sleep(0.2)
+        assert [t for t, a in rig.sink.chunks if t > stopped_at + 0.3] == []
+        assert rig.of("interrupted") == []  # the app stopped him; the rule interrupted nothing
+        assert rig.heard() == ["fresh words"] and rig.of("user_speaking") == [True, False]
+        await rig.next_reply_is_at_full_volume(7)
+    finally:
+        await rig.speaker.close()
+
+
+@pytest.mark.parametrize("during", ["dip", "stop-fade"])
+async def test_listen_off_during_a_dip_or_a_stop_fade_lets_george_carry_on(during):
+    settings = settings_with(talk_over=talk_over(stop_fade_ms=500))
+    rig = await TalkRig(tts=FakeTTS(seconds=2.5)).start(settings)
+    try:
+        await rig.george_starts(8, "A long sentence.")
+        await asyncio.sleep(0.2)
+        rig.mic.play(tone(1500, 12000) + quiet(300))
+        await wait_for(lambda: (0.3 if during == "dip" else 0.0) in rig.levels(), timeout=5)
+        switched = time.monotonic()
+        await rig.speaker.listen(False)
+        assert rig.of("user_speaking") == [True, False]
+        await wait_for(lambda: rig.of("speaking") == [True, False], timeout=5)
+        await asyncio.sleep(0.3)
+        assert rig.levels()[-1] == 1.0 and rig.targets[-1][1] == 250  # resumed with its fade
+        assert rig.of("interrupted") == [] and rig.heard() == []
+        later = [p for p in rig.peaks_after(switched + 0.4) if p]
+        assert later and set(later) == {LEVELS[0]}  # George went on at full volume
+        await rig.next_reply_is_at_full_volume(9)
+    finally:
+        await rig.speaker.close()
+
+
+async def test_closing_during_a_dip_sends_nothing_more_and_leaves_nothing_running():
+    rig = await TalkRig(tts=FakeTTS(seconds=3.0)).start(settings_with(talk_over=talk_over()))
+    await rig.george_starts(1, "A long sentence.")
+    await asyncio.sleep(0.2)
+    rig.mic.play(tone(1500, 12000))
+    await wait_for(lambda: 0.3 in rig.levels(), timeout=5)
+    await rig.speaker.close()
+    seen = list(rig.events)
+    await asyncio.sleep(1.0)
+    assert rig.events == seen
+    assert ("interrupted", 1) not in rig.events and rig.heard() == []
+    lingering = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+    assert lingering == []
+
+
+def test_the_gain_is_never_left_below_one_when_george_next_sounds():
+    """Every way a dip can end, then George's next sound: the gain is 1.0 before it."""
+    from jarvis_voice_helper.gain import Gain
+    from jarvis_voice_helper.talkover import Voice
+
+    now, turn = [0.0], [1]
+
+    def fresh():
+        voice = Voice(Gain(24000), clock=lambda: now[0], turn=lambda: turn[0])
+        voice.started()
+        voice.dip(0.3, 80)
+        return voice
+
+    def next_reply(voice):
+        now[0] += 0.5
+        turn[0] += 1
+        voice.started()
+        assert voice.gain.target() == 1.0 and voice.gain.level() == 1.0
+
+    endings = {
+        # talk-over stops him while he sounds: settled as the output stops
+        "interrupted": lambda v: (v.fade_out(60), v.stopping(), v.interrupted(), v.stopped()),
+        # ... while he is in the gap after a piece: settled at his next start
+        "interrupted_silent": lambda v: (v.stopped(), v.stopping(), v.interrupted()),
+        # the app's stop during a dip, then the speech ends
+        "app_stop_then_false_alarm": lambda v: (v.interrupted(), v.stopped(), v.resume(250)),
+        # the app's stop during the stop-fade, then the turn starts with nothing to stop
+        "app_stop_in_fade": lambda v: (v.fade_out(500), v.interrupted(), v.stopped(), v.resume(0)),
+        # a false alarm, resume off, then the reply ends
+        "stay": lambda v: (v.stay(), v.stopped()),
+        # resume off, and the next reply follows within the tail
+        "stay_then_quick_reply": lambda v: (v.stay(), v.stopped(), setattr_now(-0.45)),
+        # a false alarm whose fade back up is cut short by the end of the reply
+        "resume_cut_short": lambda v: (v.resume(250), v.gain.apply(bytes(200)), v.stopped()),
+        # listen off during the dip, George silent by then
+        "listen_off_silent": lambda v: (v.stopped(), v.resume(250)),
+        # natural end during a dip, then the speech is confirmed: nothing to interrupt
+        "natural_end_then_turn": lambda v: (v.stopped(), v.resume(0)),
+    }
+
+    def setattr_now(delta):
+        now[0] += delta  # next_reply adds 0.5: the next start is 50 ms after the stop
+
+    for name, end in endings.items():
+        voice = fresh()
+        end(voice)
+        try:
+            next_reply(voice)
+        except AssertionError as exc:
+            raise AssertionError(name) from exc
+
+
+async def test_talking_on_after_the_interruption_gives_one_interrupted():
+    rig = await TalkRig(tts=FakeTTS(seconds=3.0)).start(settings_with(talk_over=talk_over()))
+    try:
+        await rig.george_starts(3, "A long sentence.")
+        await asyncio.sleep(0.2)
+        # Interrupted at about 620 ms; a pause (the turn ends 50 ms after its transcript), then
+        # more words with George silent: a second turn, started at once, interrupting nothing.
+        await rig.play(tone(1000, 12000) + quiet(600) + tone(500, 4000) + quiet(400))
+        await wait_for(lambda: len(rig.heard()) == 2, timeout=5)
+        await asyncio.sleep(0.2)
+        assert rig.of("interrupted") == [3]
+        assert rig.heard() == ["fresh words", "lights on in the"]
+        assert balanced(rig.of("user_speaking")) and len(rig.of("user_speaking")) == 4
+        assert rig.levels() == [0.3, 0.0, 1.0]
+    finally:
+        await rig.speaker.close()
+
+
+async def test_a_false_alarm_inside_an_open_turn_leaves_user_speaking_to_the_turn():
+    settings = settings_with(listen_settings(end_of_turn_silence_ms=900), talk_over())
+    rig = await TalkRig(tts=FakeTTS(seconds=2.0)).start(settings)
+    try:
+        rig.mic.play(tone(400, 4000) + quiet(300))  # a turn opens with George silent
+        await wait_for(lambda: rig.of("user_speaking") == [True], timeout=5)
+        await rig.george_starts(1, "George talks over the open turn.")
+        await wait_for(lambda: rig.mic.idle, timeout=5)
+        # 380 ms more, inside the open turn and over George: dipped, then a false alarm (its
+        # decision at about 556 ms finds the detector in its silence from about 412 ms).
+        await rig.play(tone(380, 8000) + quiet(400))
+        await wait_for(lambda: rig.heard(), timeout=5)
+        await asyncio.sleep(0.2)
+        assert rig.levels() == [0.3, 1.0] and rig.of("interrupted") == []
+        assert rig.of("user_speaking") == [True, False]  # one pair: the turn's
+        kinds = [e[0] for e in rig.events if e[0] in ("user_speaking", "heard")]
+        assert kinds == ["user_speaking", "heard", "user_speaking"]  # off only after the words
+        assert rig.heard() == ["lights on in the kitchen please"]  # its words were kept
     finally:
         await rig.speaker.close()
 

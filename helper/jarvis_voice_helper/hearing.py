@@ -2,9 +2,13 @@
 
     input transport (16 kHz mono, audio_in_filter=ListenGate)
       -> Whisper (Pipecat's segmented STT, epoch-gated)
-      -> LLMUserAggregator (Silero VAD, VAD turn start, Smart Turn or fixed-silence stop,
-         TurnKeeper stop, SpeakingPlusTail mute)
+      -> LLMUserAggregator (Silero VAD, turn start, Smart Turn or fixed-silence stop,
+         TurnKeeper stop; SpeakingPlusTail mute while talk-over is off)
       -> Bridge (nothing of the hearing half reaches the voice)
+
+Turn start: with talk-over off, Pipecat's VAD start strategy, and the helper is deaf while George
+speaks and for TAIL_MS after (the mute, and the gate's hush). With talk-over on, no mute and no
+hush: `talkover.ConfirmedSpeechStart` applies the talk-over rule (exported here).
 
 `heard` is sent from the aggregator's `on_user_turn_stopped` event. This module is imported only
 when `listen.enabled` is true; Whisper, Silero and Smart Turn are imported only when built.
@@ -14,7 +18,7 @@ Nothing said is ever logged here: counts and timings only.
 import asyncio
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -49,6 +53,9 @@ from pipecat.turns.user_mute.base_user_mute_strategy import BaseUserMuteStrategy
 from pipecat.turns.user_stop.base_user_turn_stop_strategy import BaseUserTurnStopStrategy
 
 from jarvis_voice_helper.protocol import Settings, WhisperMissing
+from jarvis_voice_helper.talkover import ConfirmedSpeechStart, Voice
+
+__all__ = ["ConfirmedSpeechStart"]  # the talk-over rule, built here when talk-over is on
 
 SAMPLE_RATE = 16000  # what Silero, Smart Turn and Whisper read
 CHUNK_MS = 20
@@ -262,7 +269,9 @@ _HEARING_FRAMES = (
     UserSpeakingFrame,
     UserMuteStartedFrame,
     UserMuteStoppedFrame,
-    InterruptionFrame,  # with talk-over off nothing the user does may stop George
+    # Nothing the user does may stop George through Pipecat's own interruption: with talk-over
+    # on he is stopped where the app's `stop` enters, after this bridge (talkover.py).
+    InterruptionFrame,
 )
 
 
@@ -290,6 +299,8 @@ def gated(base: type) -> type:
     A segment belongs to the gate epoch its speech started in. If the gate has been switched
     since (listen off, perhaps on again), its transcription is skipped, and a transcript that
     finishes after a switch is dropped: nothing half-heard is sent later or carried over.
+    Segments are numbered by the detector's starts, so talk-over can discard the segment of a
+    false alarm (`discard_segment`): a cough's transcript can never reach a later turn.
     """
 
     class Gated(base):
@@ -297,30 +308,40 @@ def gated(base: type) -> type:
             super().__init__(*args, **kwargs)
             self._gate = gate
             self._segment_epoch = -1
-            self._queued_epochs: deque[int] = deque()
+            self._starts = 0  # detector starts seen: the number of the current segment
+            self._queued: deque[tuple[int, int]] = deque()  # (epoch, number) of each segment
+            self._discarded: set[int] = set()
             self.skipped_segments = 0
+
+        def discard_segment(self, number: int) -> None:
+            """Never transcribe segment `number` (the n-th detector start), or send its text."""
+            self._discarded.add(number)
 
         async def process_frame(self, frame: Frame, direction: FrameDirection):
             if isinstance(frame, VADUserStartedSpeakingFrame):
                 self._segment_epoch = self._gate.epoch
+                self._starts += 1
             elif isinstance(frame, VADUserStoppedSpeakingFrame) and self.is_usable:
-                self._queued_epochs.append(self._segment_epoch)  # Pipecat queues one segment
+                # Pipecat queues one segment
+                self._queued.append((self._segment_epoch, self._starts))
             await super().process_frame(frame, direction)
 
-        def _current(self, epoch: int) -> bool:
-            return epoch == self._gate.epoch and self._gate.on
+        def _current(self, epoch: int, number: int) -> bool:
+            return epoch == self._gate.epoch and self._gate.on and number not in self._discarded
 
         async def run_stt(self, audio: bytes):
-            epoch = self._queued_epochs.popleft() if self._queued_epochs else -1
-            if not self._current(epoch):
+            epoch, number = self._queued.popleft() if self._queued else (-1, -1)
+            if not self._current(epoch, number):
                 self.skipped_segments += 1
+                self._discarded.discard(number)
                 logger.info(f"stale speech segment skipped ({len(audio) // 2} samples)")
                 return
             async for frame in super().run_stt(audio):
-                if isinstance(frame, TranscriptionFrame) and not self._current(epoch):
+                if isinstance(frame, TranscriptionFrame) and not self._current(epoch, number):
                     self.skipped_segments += 1
                     continue
                 yield frame
+            self._discarded.discard(number)
 
     Gated.__name__ = Gated.__qualname__ = f"Gated{base.__name__}"
     return Gated
@@ -478,8 +499,9 @@ class HearingParts:
     user: FrameProcessor
     bridge: Bridge
     keeper: TurnKeeper
-    mute: SpeakingPlusTail
+    mute: SpeakingPlusTail  # installed only while talk-over is off
     speaking: UserSpeaking
+    talk_over: ConfirmedSpeechStart | None = None  # while talk-over is on
     stats: dict = field(default_factory=lambda: {"turns": 0, "heard": 0, "dropped": 0})
     closing: bool = False
 
@@ -492,6 +514,8 @@ class HearingParts:
         self.gate.set(on)
         if not on:
             self.speaking.set(False)
+            if self.talk_over is not None:
+                await self.talk_over.cancel()
             await self.keeper.abandon()
 
 
@@ -503,8 +527,14 @@ def build_input(
     stt_factory: Callable[[Settings, ListenGate], FrameProcessor] = whisper_stt,
     vad_factory: Callable = silero_vad,
     turn_analyzer_factory: Callable = smart_turn,
+    voice: Voice | None = None,
+    barge_in: Callable[[], Awaitable[None]] | None = None,
 ) -> HearingParts:
-    """Build the hearing half. Raises WhisperMissing (before any device is opened)."""
+    """Build the hearing half. Raises WhisperMissing (before any device is opened).
+
+    Talk-over applies when `talk_over.enabled` and the voice gives `voice` (George's voice as
+    the output sees it) and `barge_in` (stop him and send `interrupted`).
+    """
     from pipecat.audio.vad.vad_analyzer import VADParams
     from pipecat.processors.aggregators.llm_context import LLMContext
     from pipecat.processors.aggregators.llm_response_universal import (
@@ -523,9 +553,12 @@ def build_input(
     )
 
     listen = settings.listen
+    talk = settings.talk_over.enabled and voice is not None and barge_in is not None
     keeper_box: list[TurnKeeper] = []
     mute_box: list[SpeakingPlusTail] = []
-    gate = ListenGate(hushed=lambda: keeper_box[0].hushing() or mute_box[0].active())
+    # With talk-over on the microphone stays open while George speaks (mic_open_while_speaking):
+    # the gate hushes only so that the helper can end a turn it ended.
+    gate = ListenGate(hushed=lambda: keeper_box[0].hushing() or (not talk and mute_box[0].active()))
     keeper = TurnKeeper(gate, float(listen.max_turn_s))
     mute = SpeakingPlusTail(TAIL_MS, turn_open=lambda: keeper.turn_open)
     keeper_box.append(keeper)
@@ -545,17 +578,31 @@ def build_input(
             stop_secs=VAD_STOP_SECS,
         )
     )
+    speaking = UserSpeaking(on_user_speaking)
+    parts_box: list[HearingParts] = []
+    if talk:
+        start = ConfirmedSpeechStart(
+            settings.talk_over,
+            voice=voice,
+            vad=vad,
+            barge_in=barge_in,
+            user_speaking=speaking.set,
+            turn_open=lambda: keeper.turn_open,
+            discard_segment=getattr(stt, "discard_segment", None),
+            closing=lambda: bool(parts_box) and parts_box[0].closing,
+        )
+    else:
+        # Pipecat's own interruption never stops George: the Bridge drops it as well.
+        start = VADUserTurnStartStrategy(enable_interruptions=False)
     pair = LLMContextAggregatorPair(
         LLMContext(),
         user_params=LLMUserAggregatorParams(
             vad_analyzer=vad,
-            # Nothing the user does interrupts George in this task (talk-over is Task 5).
-            user_turn_strategies=UserTurnStrategies(
-                start=[VADUserTurnStartStrategy(enable_interruptions=False)],
-                stop=[stop, keeper],
-            ),
+            user_turn_strategies=UserTurnStrategies(start=[start], stop=[stop, keeper]),
             user_turn_strategies_params=UserTurnStrategiesParams(stop_mode=StrategyMode.FIRST),
-            user_mute_strategies=[mute],
+            # Talk-over off: deaf while George speaks. On: the rule decides (no mute, which
+            # would swallow the detector's frames while he speaks).
+            user_mute_strategies=[] if talk else [mute],
             user_turn_stop_timeout=USER_TURN_STOP_TIMEOUT_SECS,
             audio_idle_timeout=AUDIO_IDLE_TIMEOUT_SECS,
             empty_user_turn=None,  # no prompt is added for a turn with no words
@@ -564,7 +611,6 @@ def build_input(
     )
     user = pair.user()
     keeper.user = user
-    speaking = UserSpeaking(on_user_speaking)
     parts = HearingParts(
         gate=gate,
         input_params=input_params(gate),
@@ -574,7 +620,9 @@ def build_input(
         keeper=keeper,
         mute=mute,
         speaking=speaking,
+        talk_over=start if talk else None,
     )
+    parts_box.append(parts)
     started_at: list[float] = []
 
     @user.event_handler("on_user_turn_started")

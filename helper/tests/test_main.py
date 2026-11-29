@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -453,3 +454,83 @@ def test_main_keeps_the_helper_off_the_network(monkeypatch, tmp_path):
     assert code == 1
     assert os.environ["HF_HUB_OFFLINE"] == "1" and os.environ["HF_HUB_DISABLE_TELEMETRY"] == "1"
     assert "PIPECAT_SMART_TURN_LOG_DATA" not in os.environ
+
+
+async def test_talk_over_sends_interrupted_once_and_drops_the_rest_of_that_turn():
+    """A real PipecatSpeaker, scripted microphone: the person talks over George's turn 1."""
+    from test_hearing import FakeVAD, ScriptedRecogniser, tone
+    from test_pipeline import CollectingSink, FakeTTS
+
+    from jarvis_voice_helper import hearing
+    from jarvis_voice_helper.pipeline import PipecatSpeaker
+
+    out, mics = [], []
+
+    def factory(on_speaking, *, on_heard, on_user_speaking):
+        def mic(_settings, params):
+            mics.append(hearing.PcmInput(params))
+            return mics[0]
+
+        return PipecatSpeaker(
+            on_speaking,
+            on_heard=on_heard,
+            on_user_speaking=on_user_speaking,
+            tts_factory=lambda _s: FakeTTS(seconds=3.0),
+            sink_factory=lambda _s: CollectingSink(),
+            input_factory=mic,
+            stt_factory=lambda _s, gate: hearing.gated(ScriptedRecogniser)(gate=gate),
+            vad_factory=FakeVAD,
+        )
+
+    settings = Settings(
+        "bm_george",
+        1.0,
+        "/m/k.onnx",
+        "/m/v.bin",
+        None,
+        listen=protocol.ListenSettings(
+            enabled=True, whisper_path="/m/w", smart_turn=False, end_of_turn_silence_ms=200
+        ),
+        talk_over=protocol.TalkOverSettings(enabled=True),
+    )
+
+    def types_():
+        return [m["type"] for m in out]
+
+    async def until(predicate, timeout=10.0):
+        deadline = time.monotonic() + timeout
+        while not predicate():
+            assert time.monotonic() < deadline, f"timed out: {types_()}"
+            await asyncio.sleep(0.02)
+
+    class Reader:
+        def __aiter__(self):
+            return self._gen()
+
+        async def _gen(self):
+            yield protocol.encode(Hello(protocol=2, settings=settings)) + "\n"
+            yield '{"type":"listen","on":true}\n'
+            yield protocol.encode(Say(1, "A long reply.")) + "\n"
+            await until(lambda: "speaking" in types_())
+            await asyncio.sleep(0.2)
+            mics[0].play(tone(1200, 12000) + bytes(16000))
+            await until(lambda: "interrupted" in types_())
+            yield '{"type":"stop"}\n'
+            yield protocol.encode(Say(1, "The rest of the talked-over reply.")) + "\n"
+            await until(lambda: "heard" in types_())
+            yield protocol.encode(Say(2, "The answer.")) + "\n"
+            await until(lambda: types_().count("speaking") == 4)
+            yield '{"type":"shutdown"}\n'
+
+    code = await asyncio.wait_for(
+        run(Reader(), lambda line: out.append(json.loads(line)), factory), 30
+    )
+    assert code == 0
+    spoken = [(m["on"], m["turn"]) for m in out if m["type"] == "speaking"]
+    assert spoken == [(True, 1), (False, 1), (True, 2), (False, 2)]  # turn 1's rest never played
+    assert [m for m in out if m["type"] == "interrupted"] == [{"type": "interrupted", "turn": 1}]
+    heard = [m["text"] for m in out if m["type"] == "heard"]
+    assert heard == ["fresh words"]
+    talk = [m["type"] if m["type"] != "user_speaking" else f"user_{m['on']}" for m in out]
+    talk = [t for t in talk if t in ("user_True", "user_False", "interrupted", "heard")]
+    assert talk == ["user_True", "interrupted", "heard", "user_False"]

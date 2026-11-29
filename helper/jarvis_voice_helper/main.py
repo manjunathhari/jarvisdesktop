@@ -22,6 +22,7 @@ from jarvis_voice_helper.protocol import (
     Error,
     Heard,
     Hello,
+    Interrupted,
     Listen,
     ModelMissing,
     NoOutputDevice,
@@ -75,7 +76,12 @@ async def run(reader: AsyncIterable[str], writer: Writer, speaker_factory: Speak
     def on_user_speaking(on: bool) -> None:
         writer(protocol.encode(UserSpeaking(on=on)))
 
+    def on_interrupted(turn: int) -> None:
+        writer(protocol.encode(Interrupted(turn=turn)))
+
     speaker = speaker_factory(on_speaking, on_heard=on_heard, on_user_speaking=on_user_speaking)
+    if hasattr(speaker, "on_interrupted"):  # a speaker that can be talked over
+        speaker.on_interrupted = on_interrupted  # type: ignore[attr-defined]
     try:
         await speaker.start(hello.settings)
     except NoOutputDevice as exc:
