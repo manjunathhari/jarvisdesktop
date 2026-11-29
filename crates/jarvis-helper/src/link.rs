@@ -69,7 +69,7 @@ impl std::fmt::Debug for LinkEvent {
 }
 
 /// When this many messages are waiting unsent (the helper has stopped reading), new `say`
-/// messages are dropped. `stop` and `shutdown` are always queued.
+/// messages are dropped. `stop`, `listen` and `shutdown` are always queued.
 const MAX_QUEUED_SAY: usize = 256;
 
 /// The `error` code of a helper that cannot open its microphone. It sends it before `ready`,

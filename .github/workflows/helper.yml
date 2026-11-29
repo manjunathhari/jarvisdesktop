@@ -141,7 +141,8 @@ jobs:
           ff77588746d3a2595d32ab5b69ffd7b95ce2441ac57533cb66fc3eb575a115cf  vocabulary.txt
           EOF
       - name: Record the Whisper files' SHA-256
-        # No pins yet (Task 8 pins them from these values). Bare names: see the Kokoro check.
+        # The step above checks them against their pins; this shows them in the summary too.
+        # Bare names: see the Kokoro check.
         shell: bash
         run: |
           cd "$RUNNER_TEMP/whisper"

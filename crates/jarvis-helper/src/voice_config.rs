@@ -2,8 +2,12 @@
 //! owner can change them without a new build. A missing file means the defaults. A bad value
 //! never stops the app: that one key keeps its default and `load` returns a warning for it.
 //!
-//! Only `voice_engine` and `tts_speed` take effect in this slice; the rest are read now so the
-//! file does not change shape in later slices.
+//! Taking effect now: `voice_engine`, `tts_speed`, `first_chunk_max_words`, the six listening
+//! keys (`vad_threshold` to `max_turn_s`), the seven talk-over keys (`duck_on_speech` to
+//! `resume_fade_ms`) and `mic_open_while_speaking` (talk-over on or off). `tts_chunk` and
+//! `sample_rate_hz` accept one value only. `sentence_gap_ms`, `echo_cancellation`,
+//! `follow_up_window_s`, `sleep_phrase` and `ignore_noise_min_words` are read now so the file
+//! does not change shape in later slices.
 //!
 //! Every range is inclusive at both ends. Float keys also accept a whole number (`tts_speed = 1`);
 //! integer keys reject a decimal or negative number.

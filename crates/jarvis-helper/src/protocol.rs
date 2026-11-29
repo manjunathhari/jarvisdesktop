@@ -63,7 +63,7 @@ pub enum ToHelper {
         text: String,
     },
     Stop,
-    /// Turn the microphone on or off. Nothing sends it yet.
+    /// Turn the microphone on or off (`HelperVoice::listen`, as the hearing router decides).
     Listen {
         on: bool,
     },

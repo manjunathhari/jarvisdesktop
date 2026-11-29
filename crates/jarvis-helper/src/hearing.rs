@@ -23,6 +23,8 @@ pub struct Hearing {
 /// - `replying`: a reply is being worked out or spoken (the mode `Thinking`).
 /// - `talk_over`: the helper may be talked over (`mic_open_while_speaking`).
 /// - `helper_listens`: the helper said in `ready` that it opened a microphone.
+///
+/// `want_command` and `replying` never hold together: they come from different modes.
 pub fn route(
     want_command: bool,
     want_wake: bool,
