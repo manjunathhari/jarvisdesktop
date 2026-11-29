@@ -13,40 +13,41 @@ import sys
 import time
 
 TICK = 0.015625
-_real = time.monotonic
 
 
-def coarse():
-    return math.floor(_real() / TICK) * TICK
+def install() -> None:
+    """Make the clock and the event loop's waits coarse, as on Windows. Call before any import
+    of the code under test."""
+    real = time.monotonic
+
+    def coarse():
+        return math.floor(real() / TICK) * TICK
+
+    time.monotonic = coarse
+    names = ("DefaultSelector", "EpollSelector", "PollSelector", "SelectSelector")
+    for cls in {getattr(selectors, n) for n in names if hasattr(selectors, n)}:
+        orig = cls.select
+
+        def select(self, timeout=None, _orig=orig):
+            if timeout is not None and timeout > 0:
+                timeout = math.ceil(timeout / TICK) * TICK
+            return _orig(self, timeout)
+
+        cls.select = select
+
+    import asyncio.base_events as base_events
+
+    init = base_events.BaseEventLoop.__init__
+
+    def coarse_init(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        self._clock_resolution = TICK
+
+    base_events.BaseEventLoop.__init__ = coarse_init
 
 
-time.monotonic = coarse
-for cls in {
-    getattr(selectors, n)
-    for n in ("DefaultSelector", "EpollSelector", "PollSelector", "SelectSelector")
-    if hasattr(selectors, n)
-}:
-    orig = cls.select
+if __name__ == "__main__":
+    install()
+    import pytest
 
-    def select(self, timeout=None, _orig=orig):
-        if timeout is not None and timeout > 0:
-            timeout = math.ceil(timeout / TICK) * TICK
-        return _orig(self, timeout)
-
-    cls.select = select
-
-import asyncio.base_events as base_events  # noqa: E402
-
-_init = base_events.BaseEventLoop.__init__
-
-
-def init(self, *args, **kwargs):
-    _init(self, *args, **kwargs)
-    self._clock_resolution = TICK
-
-
-base_events.BaseEventLoop.__init__ = init
-
-import pytest  # noqa: E402
-
-sys.exit(pytest.main(sys.argv[1:]))
+    sys.exit(pytest.main(sys.argv[1:]))
