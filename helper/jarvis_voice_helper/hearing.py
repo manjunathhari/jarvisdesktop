@@ -65,7 +65,10 @@ TAIL_MS = 250  # the mute outlasts George's last sound by this much (device late
 NO_SPEECH_PROB = 0.4  # Whisper segments at or above this no-speech probability are dropped
 VAD_STOP_SECS = 0.2
 # With no audio arriving (gate shut) Pipecat ends the speech it was hearing after this long.
-AUDIO_IDLE_TIMEOUT_SECS = 0.3
+# Pipecat's default: a shorter value split live speech whenever the event loop stalled for longer
+# (the timer runs before the frames queued during the stall reach the aggregator). A turn the
+# helper ends (`listen off`, max_turn_s) is ended by the TurnKeeper at once, whatever this is.
+AUDIO_IDLE_TIMEOUT_SECS = 1.0
 USER_TURN_STOP_TIMEOUT_SECS = 5.0  # a turn with no transcript (noise) ends after this
 # The longest the turn waits, from the end of the speech, for the last segment's transcript when
 # an earlier segment of the turn already gave words. A transcript (or a segment with no words,

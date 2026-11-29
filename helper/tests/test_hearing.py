@@ -362,6 +362,24 @@ async def test_a_trailing_sound_with_no_words_does_not_hold_the_turn_open(smart)
         await rig.speaker.close()
 
 
+async def test_a_stall_of_the_event_loop_mid_speech_does_not_split_it():
+    # Kokoro's phonemisation (or a starved CPU) can hold the loop: after it, Pipecat's idle timer
+    # runs before the queued microphone frames reach the aggregator. 0.4 s held 1.2 s into 3 s of
+    # speech: with an idle timeout of 0.3 s that ended the speech and split it in two segments
+    # (two transcripts, the second overlapping the first); at 1.0 s there is 0.6 s to spare.
+    rig = await Rig().start()
+    try:
+        asyncio.get_running_loop().call_later(1.2, lambda: time.sleep(0.4))
+        await rig.play(tone(3000, 8000) + quiet(400))
+        await wait_for(lambda: rig.heard(), timeout=5)
+        await asyncio.sleep(1.0)
+        assert len(rig.recogniser.segments) == 1
+        assert rig.heard() == ["kitchen please"]
+        assert rig.of("user_speaking") == [True, False]
+    finally:
+        await rig.speaker.close()
+
+
 async def test_an_empty_turn_sends_nothing(monkeypatch):
     monkeypatch.setattr(hearing, "USER_TURN_STOP_TIMEOUT_SECS", 0.5)
     rig = await Rig(words={8000: "   "}).start()  # a blank transcript, as noise can give
