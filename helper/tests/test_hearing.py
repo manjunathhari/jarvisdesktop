@@ -1165,17 +1165,77 @@ def test_selftest_listen_runs_a_plain_and_a_talk_over_case_and_prints_numbers_on
     assert "lighthouse" not in err.lower()
 
 
+def test_selftest_listen_prints_each_line_as_its_case_ends_with_talk_over_off_then_on(
+    tmp_path, capsys
+):
+    """R16: the plain case runs Task 4's path (talk-over off), the talk-over case runs with it
+    on, one speaker after the other; the plain line is out before the second speaker is built."""
+    from jarvis_voice_helper import selftest
+
+    words = {lv: "The lighthouse keeper climbed the STAIRS." for lv in (3000, 6000, 9000)}
+    built, err_so_far = [], []
+
+    def stt_factory(settings, gate):
+        err_so_far.append(capsys.readouterr().err)
+        built.append(settings.talk_over.enabled)
+        return hearing.gated(ScriptedRecogniser)(gate=gate, words=words)
+
+    code = selftest.run_listen(
+        "m",
+        "v",
+        str(tmp_path),
+        tts_factory=lambda _s: FakeTTS(seconds=1.0, scale=1.0),
+        stt_factory=stt_factory,
+        vad_factory=FakeVAD,
+        listen=listen_settings(whisper_path=str(tmp_path)),
+    )
+    err = "".join(err_so_far) + capsys.readouterr().err
+    assert code == 0, err
+    assert built == [False, True]  # the plain speaker had talk-over off, the second on
+    assert "case=plain stage=done" in err_so_far[1]  # printed before the second was built
+    assert "case=talk-over" not in err_so_far[1]
+    assert "case=talk-over stage=done" in err
+
+
+def test_selftest_listen_skips_the_talk_over_case_when_the_plain_case_fails(tmp_path, capsys):
+    from jarvis_voice_helper import selftest
+
+    words = {lv: "the lighthouse keeper" for lv in (3000, 6000, 9000)}  # "stairs" missing
+    built = []
+
+    def stt_factory(settings, gate):
+        built.append(settings.talk_over.enabled)
+        return hearing.gated(ScriptedRecogniser)(gate=gate, words=words)
+
+    code = selftest.run_listen(
+        "m",
+        "v",
+        str(tmp_path),
+        tts_factory=lambda _s: FakeTTS(seconds=1.0, scale=1.0),
+        stt_factory=stt_factory,
+        vad_factory=FakeVAD,
+        listen=listen_settings(whisper_path=str(tmp_path)),
+    )
+    err = capsys.readouterr().err
+    assert code == 1 and built == [False]  # the talk-over speaker was never built
+    lines = _lines(err)
+    assert "words_ok=no" in lines["plain"]
+    assert "stage=not_started" in lines["talk-over"]
+    assert err.index("case=plain") < err.index("case=talk-over")
+
+
 def test_selftest_listen_fails_when_george_is_not_stopped(tmp_path, capsys):
     """George's sentence (0.3 s) ends before the decision: heard, but nothing interrupted."""
     from jarvis_voice_helper import selftest
 
     words = {lv: "The lighthouse keeper climbed the STAIRS." for lv in (3000, 6000, 9000)}
-    voices = iter([FakeTTS(seconds=1.0, scale=1.0), FakeTTS(seconds=0.3, scale=1.0)])
+    voices = iter([FakeTTS(seconds=s, scale=1.0) for s in (1.0, 1.0, 0.3)])
     code = selftest.run_listen(
         "m",
         "v",
         str(tmp_path),
-        tts_factory=lambda _s: next(voices),  # the phrase, then George's sentence
+        # the phrase, the plain case's voice (silent), then George's sentence
+        tts_factory=lambda _s: next(voices),
         stt_factory=lambda _s, gate: hearing.gated(ScriptedRecogniser)(gate=gate, words=words),
         vad_factory=FakeVAD,
         listen=listen_settings(whisper_path=str(tmp_path)),
@@ -1209,7 +1269,7 @@ def test_real_silero_and_smart_turn_find_one_finished_turn_in_georges_voice(tmp_
 
     def stt_factory(_s, gate):
         made.append(hearing.gated(CountingRecogniser)(gate=gate))
-        return made[0]
+        return made[-1]  # a fresh one for each case's pipeline; made[0] is the plain case's
 
     code = selftest.run_listen(
         os.environ["JARVIS_KOKORO_MODEL"],
@@ -1258,8 +1318,8 @@ def test_real_silero_and_smart_turn_stop_george_when_talked_over(tmp_path, capsy
     assert "interrupted=yes interruptions=1" in talk and "turns=1" in talk
     stop_ms = int(talk.split("stop_ms=")[1].split()[0])
     assert 0 < stop_ms < 2000
-    # One speaker for both cases: the talk-over segment, begun at the detector's start with its
+    # One speaker per case: the talk-over segment, begun at the detector's start with its
     # pre-roll, holds the whole phrase, as the plain case's does (not just what followed the stop).
-    (recogniser,) = made
-    plain_ms, talk_ms = recogniser.segments
-    assert talk_ms >= plain_ms - 100
+    plain, talk = made
+    assert len(plain.segments) == 1 and len(talk.segments) == 1
+    assert talk.segments[0] >= plain.segments[0] - 100

@@ -126,11 +126,15 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Self-test listening from source
-        # Kokoro speaks a phrase; it is fed at 16 kHz through Silero, Whisper and Smart Turn.
-        # Prints stage names and numbers only (never the heard text); 120 s at most.
+        # Kokoro speaks a phrase; it is fed at 16 kHz through Silero, Whisper and Smart Turn,
+        # first on its own (talk-over off), then over George (talk-over on), each case with a
+        # speaker of its own. Prints one numbers-only line per case as it ends (never the heard
+        # text). Worst case, every start and wait running out: about 15 s to start, 30 s to make
+        # the phrase, then per case a 60 s start, 5-10 s to close and its waits (plain 3.1 s
+        # feed + 20 + 0.5; talk-over 20 + 0.3 + 2.6 feed + 10 + 20 + 0.5): about 262 s in all.
         shell: bash
         run: |
-          timeout 120 uv run python -m jarvis_voice_helper --selftest-listen \
+          timeout 360 uv run python -m jarvis_voice_helper --selftest-listen \
             --model "$RUNNER_TEMP/kokoro/kokoro-v1.0.onnx" \
             --voices "$RUNNER_TEMP/kokoro/voices-v1.0.bin" \
             --whisper "$RUNNER_TEMP/whisper"

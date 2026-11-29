@@ -28,12 +28,16 @@ PHRASE = "Good evening, Manj. All systems are ready."
 LISTEN_PHRASE = "The lighthouse keeper climbed the stairs."
 LISTEN_WORDS = ("lighthouse", "stairs")
 LEAD_IN_MS = 500  # silence before the phrase, as a microphone would give
-HEARD_WAIT_SECS = 60.0  # after the phrase has been fed; the CI step allows 120 s in all
+# Waits, chosen so that the worst case of `--selftest-listen` (both speakers starting at
+# pipeline.START_TIMEOUT_SECS and every wait running out) stays well inside the CI step's limit:
+# see the arithmetic in the CI workflow's step "Self-test listening from source".
+HEARD_WAIT_SECS = 20.0  # for the turn to end after the phrase has been fed (CI: about 1 s)
 # One piece (no more words than the first-chunk limit), long enough that George is still
 # speaking when the decision to stop him falls: about 3 s against about 1 s.
 TALK_OVER_REPLY = "Please wait while I read out the whole of this long sentence."
 TALK_OVER_AFTER_SECS = 0.3  # George has been speaking this long when the phrase starts
-SPEAK_WAIT_SECS = 60.0  # for George's first sound (the voice makes the sentence first)
+SPEAK_WAIT_SECS = 20.0  # for George's first sound (the voice makes the sentence first)
+INTERRUPT_WAIT_SECS = 10.0  # after the phrase: the decision falls while it is being fed
 AUDIBLE = 100  # a written chunk with a sample above this is sound (full scale 32767)
 VOICE = "bm_george"
 MIN_SECONDS = 1.5
@@ -182,39 +186,37 @@ class _Listening:
         return words
 
 
-async def _hear_both(
+async def _hear_case(
     pcm16: bytes,
     settings: Settings,
-    plain: _Listening,
-    talk: _Listening,
+    state: _Listening,
     factories: dict,
     tts_factory: Callable[[Settings], FrameProcessor],
 ) -> None:
-    """One speaker, as the helper runs it (null output, file-backed microphone, talk-over on).
-    The plain case: George silent, the phrase is fed after a lead-in. The talk-over case: George
-    speaks a long sentence and the phrase is fed over him; it passes if he is stopped once
-    (`interrupted`) and the phrase is heard."""
+    """One case, with its own speaker, as the helper runs it (null output, file-backed
+    microphone), closed before returning. Plain (talk-over off, Task 4's path): George silent,
+    the phrase is fed after a lead-in. Talk-over (on): George speaks a long sentence and the
+    phrase is fed over him; it passes if he is stopped once and the phrase is heard."""
     from jarvis_voice_helper import hearing
     from jarvis_voice_helper.pipeline import PipecatSpeaker, null_output
 
     mics: list = []
-    case = [plain]  # the case the events belong to
 
     def on_user_speaking(on: bool) -> None:
         if on:
-            case[0].turns_started += 1
+            state.turns_started += 1
         else:
-            case[0].turns_ended += 1
+            state.turns_ended += 1
 
     def on_heard(text: str) -> None:
-        case[0].heard.append(text)
-        if case[0].heard_at is None:
-            case[0].heard_at = time.monotonic()
+        state.heard.append(text)
+        if state.heard_at is None:
+            state.heard_at = time.monotonic()
 
     def on_interrupted(_turn: int) -> None:
-        case[0].interruptions += 1
-        if case[0].interrupted_at is None:
-            case[0].interrupted_at = time.monotonic()
+        state.interruptions += 1
+        if state.interrupted_at is None:
+            state.interrupted_at = time.monotonic()
 
     def sink_factory(s: Settings) -> FrameProcessor:
         out = null_output(s)
@@ -222,7 +224,7 @@ async def _hear_both(
 
         async def write_audio_frame(frame) -> bool:  # given what the device would be given
             if any(abs(v) > AUDIBLE for v in memoryview(frame.audio).cast("h")):
-                case[0].quiet_at = time.monotonic() + len(frame.audio) / 2 / 24000
+                state.quiet_at = time.monotonic() + len(frame.audio) / 2 / 24000
             return await write(frame)
 
         out.write_audio_frame = write_audio_frame
@@ -247,10 +249,10 @@ async def _hear_both(
     set_target = gain.set_target
 
     def watch_gain(level: float, fade_ms: int) -> None:
-        if 0.0 < level < 1.0 and case[0].dip_at is None:
-            case[0].dip_at = time.monotonic()
-        if level == 0.0 and case[0].fade_at is None:
-            case[0].fade_at = time.monotonic()
+        if 0.0 < level < 1.0 and state.dip_at is None:
+            state.dip_at = time.monotonic()
+        if level == 0.0 and state.fade_at is None:
+            state.fade_at = time.monotonic()
         set_target(level, fade_ms)
 
     gain.set_target = watch_gain
@@ -262,61 +264,58 @@ async def _hear_both(
         return done()
 
     def turn_over() -> bool:  # `heard` comes before `user_speaking off`
-        return 0 < case[0].turns_started == case[0].turns_ended
+        return 0 < state.turns_started == state.turns_ended
 
     async def feed(audio: bytes) -> None:
-        state, mic = case[0], mics[0]
-        frames, sounds = mic.frames_fed, mic.sound_frames_fed
+        mic = mics[0]
         state.stage = "feed"
         mic.play(audio)
         while not mic.idle:
             await asyncio.sleep(0.01)
-            state.frames_fed, state.sound_frames = (
-                mic.frames_fed - frames,
-                mic.sound_frames_fed - sounds,
-            )
+            state.frames_fed, state.sound_frames = mic.frames_fed, mic.sound_frames_fed
         state.phrase_at = mic.first_sound_at
         state.speech_end_at = time.monotonic()
 
     try:
-        plain.stage = "load"
+        state.stage = "load"
         await speaker.start(settings)
         if not speaker.listens:
             raise RuntimeError("the speaker does not listen")
         await speaker.listen(True)
-
-        total = len(pcm16) // 2 // (hearing.SAMPLE_RATE * hearing.CHUNK_MS // 1000)
-        await feed(bytes(hearing.SAMPLE_RATE * LEAD_IN_MS // 1000 * 2) + pcm16)
-        plain.stage = "wait_turn_end"
-        await until(lambda: bool(plain.heard) and turn_over(), HEARD_WAIT_SECS)
-        await asyncio.sleep(0.5)  # a moment more, so a second (wrong) turn would show
-        plain.stage = "done" if plain.heard else "wait_turn_end"
-        if total and plain.sound_frames < total:
-            plain.stage = "feed"
-
-        case[0] = talk
-        talk.stage = "speak"
+        if not settings.talk_over.enabled:
+            total = len(pcm16) // 2 // (hearing.SAMPLE_RATE * hearing.CHUNK_MS // 1000)
+            await feed(bytes(hearing.SAMPLE_RATE * LEAD_IN_MS // 1000 * 2) + pcm16)
+            state.stage = "wait_turn_end"
+            await until(lambda: bool(state.heard) and turn_over(), HEARD_WAIT_SECS)
+            await asyncio.sleep(0.5)  # a moment more, so a second (wrong) turn would show
+            state.frames_fed, state.sound_frames = mics[0].frames_fed, mics[0].sound_frames_fed
+            state.stage = "done" if state.heard else "wait_turn_end"
+            if total and state.sound_frames < total:
+                state.stage = "feed"
+            return
+        state.stage = "speak"
         await speaker.say(1, TALK_OVER_REPLY)
         if not await until(lambda: True in speaking, SPEAK_WAIT_SECS):
             return
         await asyncio.sleep(TALK_OVER_AFTER_SECS)
-        talk.quiet_at = None  # from here on: when George went quiet
+        state.quiet_at = None  # from here on: when George went quiet
         await feed(pcm16)
         # The decision falls while the phrase is fed; a turn over without it means none.
-        talk.stage = "wait_interrupt"
-        if not await until(lambda: talk.interruptions > 0 or turn_over(), HEARD_WAIT_SECS):
+        state.stage = "wait_interrupt"
+        if not await until(lambda: state.interruptions > 0 or turn_over(), INTERRUPT_WAIT_SECS):
             return
-        talk.stage = "wait_turn_end"
+        state.stage = "wait_turn_end"
         await until(turn_over, HEARD_WAIT_SECS)
         await asyncio.sleep(0.5)
-        talk.stage = "done" if talk.heard else "wait_turn_end"
+        state.frames_fed, state.sound_frames = mics[0].frames_fed, mics[0].sound_frames_fed
+        state.stage = "done" if state.heard else "wait_turn_end"
     finally:
         await speaker.close()
 
 
-def _lines_out(*states: _Listening) -> None:
-    for state in states:
-        print(state.line(), file=sys.stderr)
+def _line_out(state: _Listening) -> None:
+    """Print a case's line the moment the case has ended: a step killed later keeps it."""
+    print(state.line(), file=sys.stderr, flush=True)
 
 
 def run_listen(
@@ -333,9 +332,11 @@ def run_listen(
     """Speak LISTEN_PHRASE with the real voice, resample it to 16 kHz and feed it, from a
     file-backed microphone, through the same VAD, Whisper and turn pipeline the helper uses:
     first on its own (case plain), then over George speaking on the null output with talk-over
-    on (case talk-over). Exits 0 only if both cases hear LISTEN_WORDS and the second stops
-    George once. Needs no sound device. Prints one line of numbers and stage names per case to
-    stderr, never what was heard."""
+    on (case talk-over), each with a speaker of its own, the first closed before the second is
+    built. The plain case runs with talk-over off (Task 4's path). Exits 0 only if both cases
+    hear LISTEN_WORDS and the second stops George once; a failed plain case skips the second.
+    Needs no sound device. Prints one line of numbers and stage names per case to stderr as
+    soon as that case ends, never what was heard."""
     from pipecat.audio.utils import create_file_resampler
 
     from jarvis_voice_helper import hearing
@@ -366,20 +367,38 @@ def run_listen(
         pcm = bytes(collector.pcm[: len(collector.pcm) // 2 * 2])
         pcm16 = asyncio.run(create_file_resampler().resample(pcm, rate, hearing.SAMPLE_RATE))
         state.audio_ms = talk.audio_ms = len(pcm16) // 2 * 1000 // hearing.SAMPLE_RATE
-        talk_settings = replace(settings, talk_over=TalkOverSettings(enabled=True))
-        asyncio.run(_hear_both(pcm16, talk_settings, state, talk, factories, tts_factory))
     except (ModelMissing, WhisperMissing) as exc:
-        _lines_out(state, talk)
+        _line_out(state)
+        _line_out(talk)
         return _fail(f"{exc} (stage {state.stage})")
     except Exception as exc:
-        _lines_out(state, talk)
-        failed = talk if talk.stage != "not_started" else state
-        return _fail(f"{type(exc).__name__} at stage {failed.stage} ({failed.case})")
-    _lines_out(state, talk)
-    if not state.heard:
-        return _fail(f"nothing was heard (stage {state.stage})")
-    if not state.passed:
-        return _fail("the heard text does not hold the expected words")
+        _line_out(state)
+        _line_out(talk)
+        return _fail(f"{type(exc).__name__} at stage {state.stage}")
+
+    # The plain case: talk-over off, Task 4's path (the mute while George speaks installed).
+    problem = None
+    try:
+        asyncio.run(_hear_case(pcm16, settings, state, factories, tts_factory))
+    except Exception as exc:
+        problem = f"{type(exc).__name__} at stage {state.stage}"
+    _line_out(state)
+    if problem is None and not state.heard:
+        problem = f"nothing was heard (stage {state.stage})"
+    elif problem is None and not state.passed:
+        problem = "the heard text does not hold the expected words"
+    if problem is not None:
+        _line_out(talk)  # stage not_started: skipped
+        return _fail(problem)
+
+    # The talk-over case, with a speaker of its own (the first is closed).
+    talk_settings = replace(settings, talk_over=TalkOverSettings(enabled=True))
+    try:
+        asyncio.run(_hear_case(pcm16, talk_settings, talk, factories, tts_factory))
+    except Exception as exc:
+        _line_out(talk)
+        return _fail(f"{type(exc).__name__} at stage {talk.stage} (talk-over)")
+    _line_out(talk)
     if talk.interruptions != 1:
         return _fail(f"talk-over: George was stopped {talk.interruptions} times, not once")
     if not talk.heard:
