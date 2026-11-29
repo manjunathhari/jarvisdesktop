@@ -427,6 +427,17 @@ async def test_the_context_frame_never_reaches_the_voice():
             await super().process_frame(frame, direction)
 
     rig = await Rig(tts=Watching(seconds=0.3)).start()
+    bridge = rig.speaker._hearing.bridge
+    dropped: list[type] = []  # what the Bridge was given going downstream, and dropped
+    bridge_process = bridge.process_frame
+
+    async def recording(frame, direction):
+        before = bridge.dropped
+        await bridge_process(frame, direction)
+        if bridge.dropped > before:
+            dropped.append(type(frame))
+
+    bridge.process_frame = recording
     try:
         await rig.play(tone(400, 12000) + quiet(150))
         await wait_for(lambda: rig.heard(), timeout=5)
@@ -436,6 +447,8 @@ async def test_the_context_frame_never_reaches_the_voice():
         await rig.speaker.close()
     leaked = {LLMContextFrame, LLMContextUserTurnFrame, InputAudioRawFrame, TranscriptionFrame}
     assert not leaked & set(seen)
+    # The guard is only meaningful if a context frame was made: the Bridge dropped it.
+    assert {LLMContextFrame, LLMContextUserTurnFrame} & set(dropped), set(dropped)
     assert rig.heard() == ["fresh words"]
 
 
