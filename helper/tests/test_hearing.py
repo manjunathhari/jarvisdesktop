@@ -18,6 +18,7 @@ import types
 
 import pytest
 from loguru import logger
+from pipecat.audio.turn.base_turn_analyzer import BaseTurnAnalyzer, BaseTurnParams, EndOfTurnState
 from pipecat.audio.vad.vad_analyzer import VADAnalyzer, VADParams
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
@@ -77,8 +78,8 @@ class FakeVAD(VADAnalyzer):
 class ScriptedRecogniser(SegmentedSTTService):
     """A recogniser that answers each segment with the word of its loudest tone."""
 
-    def __init__(self, words=None, **kwargs):
-        super().__init__(ttfs_p99_latency=0.3, **kwargs)
+    def __init__(self, words=None, ttfs_p99_latency=0.3, **kwargs):
+        super().__init__(ttfs_p99_latency=ttfs_p99_latency, **kwargs)
         self.words = WORDS if words is None else words
         self.segments: list[int] = []  # peak of each segment transcribed
         self.audio: list[bytes] = []  # each segment transcribed, as given
@@ -134,7 +135,7 @@ def settings_with(listen=None, talk_over=None) -> Settings:
 class Rig:
     """A PipecatSpeaker with a fake voice, a collecting sink, a scripted mic and recogniser."""
 
-    def __init__(self, tts=None, words=None):
+    def __init__(self, tts=None, words=None, recogniser=None, turn_analyzer=None):
         self.events: list[tuple] = []
         self.sink = CollectingSink()
         self.tts = tts or FakeTTS(seconds=0.4)
@@ -149,9 +150,11 @@ class Rig:
             return self.mic
 
         def stt_factory(_settings, gate):
-            self.recogniser = hearing.gated(ScriptedRecogniser)(gate=gate, words=self.words)
+            made = hearing.gated(recogniser or ScriptedRecogniser)
+            self.recogniser = made(gate=gate, words=self.words)
             return self.recogniser
 
+        turn = {} if turn_analyzer is None else {"turn_analyzer_factory": lambda _s: turn_analyzer}
         self.speaker = PipecatSpeaker(
             lambda on, turn: self.events.append(("speaking", on)),
             on_heard=lambda text: self.events.append(("heard", text)),
@@ -161,6 +164,7 @@ class Rig:
             input_factory=input_factory,
             stt_factory=stt_factory,
             vad_factory=FakeVAD,
+            **turn,
         )
 
     def heard(self) -> list[str]:
@@ -241,6 +245,119 @@ async def test_a_finished_turn_is_sent_as_one_heard_line():
             ("heard", "lights on in the kitchen please"),
             ("user_speaking", False),
         ]
+    finally:
+        await rig.speaker.close()
+
+
+class PacedRecogniser(ScriptedRecogniser):
+    """A ScriptedRecogniser that takes `DELAYS[n]` seconds over its n-th segment (the last one for
+    any later segment) and is given the latency the Whisper service is given (hearing's)."""
+
+    DELAYS: tuple[float, ...] = (0.3,)
+
+    def __init__(self, **kwargs):
+        # None (no value in hearing) is what Pipecat gives a service built without one: 1.0 s.
+        p99 = getattr(hearing, "STT_P99_LATENCY_SECS", None)
+        super().__init__(ttfs_p99_latency=p99, **kwargs)
+
+    async def run_stt(self, audio):
+        await asyncio.sleep(self.DELAYS[min(len(self.segments), len(self.DELAYS) - 1)])
+        async for frame in super().run_stt(audio):
+            yield frame
+
+
+def paced(*delays: float) -> type:
+    return type("Paced", (PacedRecogniser,), {"DELAYS": delays})
+
+
+class FakeTurn(BaseTurnAnalyzer):
+    """A turn model that finds the turn incomplete at the first pause and complete at the next."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    @property
+    def speech_triggered(self) -> bool:
+        return False
+
+    @property
+    def params(self) -> BaseTurnParams:
+        return BaseTurnParams()
+
+    def append_audio(self, buffer, is_speech):
+        return EndOfTurnState.INCOMPLETE
+
+    async def analyze_end_of_turn(self):
+        self.calls += 1
+        return (EndOfTurnState.INCOMPLETE if self.calls == 1 else EndOfTurnState.COMPLETE), None
+
+    def clear(self):
+        pass
+
+
+def pause_rig(smart: bool, *delays: float) -> tuple["Rig", Settings]:
+    """A rig whose turn ends on Smart Turn (a fake model) or on 900 ms of silence."""
+    if smart:
+        settings = settings_with(listen_settings(smart_turn=True))
+        return Rig(recogniser=paced(*delays), turn_analyzer=FakeTurn()), settings
+    settings = settings_with(listen_settings(end_of_turn_silence_ms=900))
+    return Rig(recogniser=paced(*delays)), settings
+
+
+@pytest.mark.parametrize("smart", [False, True], ids=["silence", "smart_turn"])
+async def test_a_request_with_a_pause_is_one_heard_even_when_its_last_transcript_is_slow(smart):
+    # "lights on in the" (transcribed in 0.3 s), a 0.6 s pause, "kitchen please", whose
+    # transcript takes 1.5 s: about 1.7 s after the speech ends. With Pipecat's default latency
+    # (1.0 s) the turn closed on the first part about 1.0 s (Smart Turn) or 1.1 s (silence)
+    # after the speech ended, and the second part's transcript found no turn open.
+    rig, settings = pause_rig(smart, 0.3, 1.5)
+    await rig.start(settings)
+    try:
+        await rig.play(tone(500, 4000) + quiet(600) + tone(600, 8000) + quiet(300))
+        await wait_for(lambda: rig.heard(), timeout=8)
+        await asyncio.sleep(1.0)
+        assert rig.heard() == ["lights on in the kitchen please"]
+        assert len(rig.recogniser.segments) == 2
+        assert rig.of("user_speaking") == [True, False]
+    finally:
+        await rig.speaker.close()
+
+
+@pytest.mark.parametrize("smart", [False, True], ids=["silence", "smart_turn"])
+async def test_a_quick_last_transcript_ends_the_turn_as_soon_as_before(smart):
+    # The last transcript takes 0.2 s, and it is final: the turn ends on it (Smart Turn), or at
+    # the 900 ms silence (about 1.1 s after the speech), never at the recogniser's safety net
+    # (STT_P99_LATENCY_SECS after the speech). Bounds: about 0.45 s and 1.1 s expected, 1.2 s and
+    # 1.9 s allowed, the net is 3.8 s or more away.
+    rig, settings = pause_rig(smart, 0.3, 0.2)
+    await rig.start(settings)
+    try:
+        await rig.play(tone(500, 4000) + quiet(600) + tone(600, 8000))
+        ended = time.monotonic()
+        await wait_for(lambda: rig.heard(), timeout=8)
+        took = time.monotonic() - ended
+        assert took < (1.2 if smart else 1.9), took
+        assert rig.heard() == ["lights on in the kitchen please"]
+    finally:
+        await rig.speaker.close()
+
+
+@pytest.mark.parametrize("smart", [False, True], ids=["silence", "smart_turn"])
+async def test_a_trailing_sound_with_no_words_does_not_hold_the_turn_open(smart):
+    # Words, then a breath or click (level 3000: no words) as the last segment. Its empty result
+    # tells the turn that nothing more is coming, so the turn ends as on a final transcript and
+    # does not wait for the safety net (STT_P99_LATENCY_SECS after the speech). Bounds as above.
+    rig, settings = pause_rig(smart, 0.3, 0.1)
+    await rig.start(settings)
+    try:
+        await rig.play(tone(500, 4000) + quiet(400) + tone(300, 3000))
+        ended = time.monotonic()
+        await wait_for(lambda: rig.heard(), timeout=8)
+        took = time.monotonic() - ended
+        assert took < (1.2 if smart else 1.9), took
+        assert rig.heard() == ["lights on in the"]
+        assert len(rig.recogniser.segments) == 2
     finally:
         await rig.speaker.close()
 
@@ -1174,6 +1291,7 @@ def test_the_recogniser_is_whisper_from_the_local_folder_on_the_cpu(tmp_path, mo
     assert isinstance(stt, whisper_stt.WhisperSTTService)
     assert stt._settings.language == "en"
     assert stt._settings.no_speech_prob == hearing.NO_SPEECH_PROB
+    assert stt.service_metadata_frame().ttfs_p99_latency == hearing.STT_P99_LATENCY_SECS
 
 
 async def test_a_microphone_that_cannot_open_means_no_hearing_but_speech_works():

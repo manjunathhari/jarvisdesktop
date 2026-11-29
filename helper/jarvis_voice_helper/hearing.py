@@ -37,6 +37,7 @@ from pipecat.frames.frames import (
     LLMContextFrame,
     LLMContextUserTurnFrame,
     StartFrame,
+    TranscriptionFinalizedFrame,
     TranscriptionFrame,
     UserMuteStartedFrame,
     UserMuteStoppedFrame,
@@ -51,6 +52,7 @@ from pipecat.transports.base_input import BaseInputTransport
 from pipecat.transports.base_transport import TransportParams
 from pipecat.turns.user_mute.base_user_mute_strategy import BaseUserMuteStrategy
 from pipecat.turns.user_stop.base_user_turn_stop_strategy import BaseUserTurnStopStrategy
+from pipecat.utils.time import time_now_iso8601
 
 from jarvis_voice_helper.protocol import Settings, WhisperMissing
 from jarvis_voice_helper.talkover import ConfirmedSpeechStart, Voice
@@ -65,6 +67,13 @@ VAD_STOP_SECS = 0.2
 # With no audio arriving (gate shut) Pipecat ends the speech it was hearing after this long.
 AUDIO_IDLE_TIMEOUT_SECS = 0.3
 USER_TURN_STOP_TIMEOUT_SECS = 5.0  # a turn with no transcript (noise) ends after this
+# The longest the turn waits, from the end of the speech, for the last segment's transcript when
+# an earlier segment of the turn already gave words. A transcript (or a segment with no words,
+# see `gated`) ends that wait at once, so this is only a safety net: above the slowest
+# transcription of a last segment (CI's Windows runner: about 1.1 s for a 2.6 s phrase), and below
+# USER_TURN_STOP_TIMEOUT_SECS, which would end the turn on the earlier words anyway. Pipecat's
+# default, 1.0 s, cut a request with a pause in it whenever its last part took longer.
+STT_P99_LATENCY_SECS = 4.0
 ABANDON_HUSH_MAX_SECS = 1.0  # longest the mic is fed silence so an abandoned turn can end
 CUT_HUSH_MAX_SECS = 5.0  # longest the mic is fed silence so a turn over max_turn_s can end
 WHISPER_FILES = ("config.json", "model.bin", "tokenizer.json", "vocabulary.txt")
@@ -311,6 +320,10 @@ def gated(base: type) -> type:
     aggregator's own queued copy) in two different tasks, so without the wait a cough could be
     transcribed before the rule had called it a false alarm. The rule gives a verdict on every
     segment: at its start when George is silent, else by the time its stop is handled.
+
+    When the newest segment gives no words it says so (TranscriptionFinalizedFrame), as a final
+    transcript would, so a trailing breath or click never holds the turn open for the stop
+    strategies' safety net (STT_P99_LATENCY_SECS).
     """
 
     class Gated(base):
@@ -374,12 +387,18 @@ def gated(base: type) -> type:
                 self._discarded.discard(number)
                 logger.info(f"stale speech segment skipped ({len(audio) // 2} samples)")
                 return
+            words = False
             async for frame in super().run_stt(audio):
                 if isinstance(frame, TranscriptionFrame) and not self._current(epoch, number):
                     self.skipped_segments += 1
                     continue
+                words = words or isinstance(frame, TranscriptionFrame)
                 yield frame
             self._discarded.discard(number)
+            if not words and number == self._starts:
+                # The newest segment gave no words (a breath, a click): nothing more is coming,
+                # as a final transcript would say, so the turn need not wait for its safety net.
+                yield TranscriptionFinalizedFrame(timestamp=time_now_iso8601())
 
     Gated.__name__ = Gated.__qualname__ = f"Gated{base.__name__}"
     return Gated
@@ -410,6 +429,7 @@ def whisper_stt(settings: Settings, gate: ListenGate) -> FrameProcessor:
             ),
             device="cpu",
             compute_type="int8",
+            ttfs_p99_latency=STT_P99_LATENCY_SECS,
         )
     except Exception as exc:
         name = type(exc).__name__
