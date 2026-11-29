@@ -8,7 +8,10 @@
 //! without it the helper ignores `listen`), `--hear "<text>"` (needs `--listens`; after each
 //! `listen` on, writes `user_speaking` on, `heard` with the text, `user_speaking` off) and
 //! `--interrupt-on-say` (answers each `say` with `speaking` on, `interrupted`, `speaking` off,
-//! each carrying that `say`'s turn).
+//! each carrying that `say`'s turn; with `--hear` as well, the `interrupted` is followed by
+//! `user_speaking` on, `heard` with the text, `user_speaking` off, as the real helper writes the
+//! words that talked over George). Every `listen` line it reads is reported on stderr as
+//! `fake-helper got listen on` / `fake-helper got listen off`, so tests can see it arrive.
 
 use std::io::{BufRead, Write};
 
@@ -96,7 +99,17 @@ fn main() {
             out(&format!(
                 r#"{{"type":"speaking","on":false,"turn":{turn}}}"#
             ));
-        } else if line.starts_with(r#"{"type":"listen","on":true"#) {
+            if let (true, true, Some(text)) = (interrupt, listens, &hear) {
+                out(r#"{"type":"user_speaking","on":true}"#);
+                out(&format!(r#"{{"type":"heard","text":"{text}"}}"#));
+                out(r#"{"type":"user_speaking","on":false}"#);
+            }
+        } else if line.starts_with(r#"{"type":"listen""#) {
+            let on = line.starts_with(r#"{"type":"listen","on":true"#);
+            eprintln!("fake-helper got listen {}", if on { "on" } else { "off" });
+            if !on {
+                continue;
+            }
             if let (true, Some(text)) = (listens, &hear) {
                 out(r#"{"type":"user_speaking","on":true}"#);
                 out(&format!(r#"{{"type":"heard","text":"{text}"}}"#));

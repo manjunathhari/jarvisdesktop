@@ -9,7 +9,7 @@ pub mod protocol;
 pub mod supervisor;
 pub mod voice_config;
 
-pub use hearing::{route, Hearing};
+pub use hearing::{route, Hearing, HearingRouter};
 pub use link::{HelperLink, HelperVoice, LinkEvent};
 pub use process::{spawn, Running};
 pub use protocol::{FromHelper, HelperSettings, ListenSettings, TalkOverSettings, ToHelper};
