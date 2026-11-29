@@ -14,7 +14,7 @@ from pipecat.services.tts_service import TTSService
 from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.transports.base_transport import TransportParams
 
-from jarvis_voice_helper.pipeline import PipecatSpeaker
+from jarvis_voice_helper.pipeline import PipecatSpeaker, RealTimePace
 from jarvis_voice_helper.protocol import ModelMissing, NoOutputDevice, Settings
 
 SETTINGS = Settings("bm_george", 1.0, "/m/k.onnx", "/m/v.bin", None)
@@ -67,6 +67,7 @@ class CollectingSink(BaseOutputTransport):
         self.scale = scale
         super().__init__(TransportParams(audio_out_enabled=True, audio_out_sample_rate=RATE))
         self.chunks = []
+        self._pace = RealTimePace()  # a fixed sleep per chunk drifts under a coarse timer
 
     async def start(self, frame: StartFrame):
         await super().start(frame)
@@ -74,7 +75,7 @@ class CollectingSink(BaseOutputTransport):
 
     async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         self.chunks.append((time.monotonic(), frame.audio))
-        await asyncio.sleep(len(frame.audio) / 2 / RATE)  # a sound device blocks while it plays
+        await self._pace.wait(len(frame.audio) / 2 / RATE)  # a sound device blocks while it plays
         return True
 
     def levels(self):
@@ -886,3 +887,21 @@ async def test_the_speaker_puts_one_gain_on_its_output_and_leaves_the_sound_alon
         await speaker.close()
     assert {_peak(a) for _, a in sink.chunks[:2]} == {LEVELS[0]}  # untouched at 1.0
     assert {_peak(a) for _, a in sink.chunks[mark + 1 :]} == {LEVELS[0] // 2}
+
+
+async def test_real_time_pacing_follows_a_deadline_so_errors_never_add_up():
+    """The null output (and the test sink) take as long as the audio would to play even where
+    every sleep over- or undershoots (Windows' 15.6 ms timer): each chunk sleeps until its own
+    deadline, not for a fixed length after the last."""
+    from jarvis_voice_helper.pipeline import RealTimePace
+
+    for error in (0.007, -0.012):  # every sleep 7 ms late, or 12 ms early
+        now = [100.0]
+
+        async def sleep(secs, error=error, now=now):
+            now[0] += max(0.0, secs + error)
+
+        pace = RealTimePace(clock=lambda now=now: now[0], sleep=sleep)
+        for _ in range(25):
+            await pace.wait(0.04)  # 1.0 s of 40 ms chunks
+        assert abs(now[0] - 101.0) < 0.02, (error, now[0])  # fixed sleeps: 0.175 s or 0.3 s off

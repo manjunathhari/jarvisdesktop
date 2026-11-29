@@ -3,6 +3,7 @@ when listening is enabled, hears through the microphone first (see hearing.py)."
 
 import asyncio
 import sys
+import time
 from collections import deque
 from collections.abc import Callable
 from pathlib import Path
@@ -198,6 +199,31 @@ def local_output(settings: Settings) -> FrameProcessor:
         raise NoOutputDevice(f"cannot open the sound output ({type(exc).__name__})") from exc
 
 
+class RealTimePace:
+    """Sleeps so that a run of waits lasts as long as the audio it stands for: each wait ends at
+    its own deadline, so a sleep that ends early or late (Windows' 15.6 ms timer: either way,
+    with the event loop idle or busy) is made up at the next and errors never add up. After a
+    real pause (more than RESTART_SECS behind) it starts afresh rather than catching up."""
+
+    RESTART_SECS = 0.05
+
+    def __init__(
+        self,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Any] = asyncio.sleep,
+    ):
+        self._clock = clock
+        self._sleep = sleep
+        self._next: float | None = None
+
+    async def wait(self, secs: float) -> None:
+        now = self._clock()
+        if self._next is None or now - self._next > self.RESTART_SECS:
+            self._next = now
+        self._next += secs
+        await self._sleep(max(0.0, self._next - now))
+
+
 def null_output(settings: Settings) -> FrameProcessor:
     """Diagnostic output (`--output null`): behaves like the sound output but plays nothing.
 
@@ -214,13 +240,14 @@ def null_output(settings: Settings) -> FrameProcessor:
             super().__init__(
                 TransportParams(audio_out_enabled=True, audio_out_sample_rate=SAMPLE_RATE)
             )
+            self._pace = RealTimePace()
 
         async def start(self, frame: StartFrame):
             await super().start(frame)
             await self.set_transport_ready(frame)
 
         async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
-            await asyncio.sleep(len(frame.audio) / 2 / SAMPLE_RATE)  # as long as playing takes
+            await self._pace.wait(len(frame.audio) / 2 / SAMPLE_RATE)  # as long as playing takes
             return True
 
     return NullOutputTransport()
