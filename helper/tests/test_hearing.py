@@ -1324,6 +1324,49 @@ def test_the_recogniser_is_whisper_from_the_local_folder_on_the_cpu(tmp_path, mo
     assert stt.service_metadata_frame().ttfs_p99_latency == hearing.STT_P99_LATENCY_SECS
 
 
+def test_a_recogniser_without_pipecats_speech_buffer_fails_the_build(tmp_path, monkeypatch):
+    """The pre-roll is set on a private part of Pipecat 1.17.0: if an upgrade renames it, the
+    build fails with PipecatChanged instead of quietly keeping Pipecat's 1 s buffer."""
+    import pipecat.services.whisper.stt as whisper_stt
+
+    class FakeWhisperModel:
+        def __init__(self, model, **kwargs):
+            pass
+
+    init = SegmentedSTTService.__init__
+
+    def without_buffer(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        del self._speech_buffer
+
+    monkeypatch.setattr(whisper_stt, "WhisperModel", FakeWhisperModel)
+    monkeypatch.setattr(SegmentedSTTService, "__init__", without_buffer)
+    for name in hearing.WHISPER_FILES:
+        (tmp_path / name).write_bytes(b"x")
+    settings = settings_with(listen_settings(whisper_path=str(tmp_path)))
+    with pytest.raises(hearing.PipecatChanged, match="_speech_buffer"):
+        hearing.whisper_stt(settings, hearing.ListenGate())
+
+
+def test_a_vad_without_pipecats_state_fails_the_build():
+    """Talk-over reads the detector's private state to tell speech from a pause: without it,
+    George could never be stopped, so the build fails with PipecatChanged instead."""
+
+    class NoState(FakeVAD):
+        def set_params(self, params):
+            super().set_params(params)
+            del self._vad_state
+
+    with pytest.raises(hearing.PipecatChanged, match="_vad_state"):
+        hearing.build_input(
+            settings_with(talk_over=talk_over()),
+            lambda _text: None,
+            lambda _on: None,
+            stt_factory=lambda _s, gate: hearing.gated(ScriptedRecogniser)(gate=gate),
+            vad_factory=NoState,
+        )
+
+
 async def test_a_microphone_that_cannot_open_means_no_hearing_but_speech_works():
     events = []
 

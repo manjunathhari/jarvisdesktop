@@ -89,6 +89,14 @@ OnUserSpeaking = Callable[[bool], None]
 Clock = Callable[[], float]
 
 
+class PipecatChanged(RuntimeError):
+    """A private part of Pipecat 1.17.0 that the helper relies on is missing (an upgrade?).
+
+    Raised while the pipeline is built, so the helper fails to start (`internal`, with this
+    class name) instead of running with talk-over that can never stop George or a wrong
+    pre-roll. The message names the part, never anything heard."""
+
+
 class ListenGate(BaseAudioFilter):
     """Decides whether any microphone audio enters the pipeline. Starts off.
 
@@ -440,6 +448,8 @@ def whisper_stt(settings: Settings, gate: ListenGate) -> FrameProcessor:
     # The audio kept from before the VAD reports speech: the VAD reports it vad_min_speech_ms
     # late, and vad_pre_roll_ms more is kept before that (as Smart Turn counts its pre-speech).
     # Pipecat's default is 1 s and is not a constructor parameter in 1.17.0.
+    if not hasattr(stt, "_speech_buffer"):
+        raise PipecatChanged("SegmentedSTTService has no _speech_buffer")
     stt._speech_buffer = SpeechSegmentBuffer(pre_speech_secs=_pre_speech_secs(settings))
     return stt
 
@@ -644,6 +654,11 @@ def build_input(
             stop_secs=VAD_STOP_SECS,
         )
     )
+    # Talk-over reads the detector's state to tell speech from a pause. Pipecat creates it when
+    # the sample rate is set (at pipeline start, to this same rate); set it now to check it.
+    vad.set_sample_rate(SAMPLE_RATE)
+    if not hasattr(vad, "_vad_state"):
+        raise PipecatChanged("the VAD analyzer has no _vad_state")
     speaking = UserSpeaking(on_user_speaking)
     parts_box: list[HearingParts] = []
     if talk:
