@@ -200,7 +200,8 @@ fn helper_closed(shared: &Arc<Shared>, id: u64) {
     });
 }
 
-/// Wait for the helper's first answer: `Ok(version)` on `ready`.
+/// Wait for the helper's first answer: `Ok(version)` on `ready`. An `error` before it ends the
+/// wait, except `no_input_device` (`is_fatal_before_ready`): that helper still speaks.
 async fn wait_ready(rx: &mut mpsc::UnboundedReceiver<LinkEvent>) -> Result<String, String> {
     let deadline = tokio::time::Instant::now() + READY_WAIT;
     loop {
@@ -208,7 +209,11 @@ async fn wait_ready(rx: &mut mpsc::UnboundedReceiver<LinkEvent>) -> Result<Strin
             Err(_) => return Err("the voice helper did not become ready in 60 s".into()),
             Ok(Some(LinkEvent::Ready { helper_version, .. })) => return Ok(helper_version),
             Ok(Some(LinkEvent::Error { code, .. })) => {
-                return Err(format!("the voice helper failed to start ({code})"))
+                if jarvis_helper::link::is_fatal_before_ready(&code) {
+                    return Err(format!("the voice helper failed to start ({code})"));
+                }
+                // No microphone: it still speaks, its `ready` follows, the ears keep the hearing.
+                tracing::warn!(code = %code, "the voice helper cannot listen; it still speaks");
             }
             Ok(Some(LinkEvent::Closed)) | Ok(None) => {
                 return Err("the voice helper exited before it was ready".into())
