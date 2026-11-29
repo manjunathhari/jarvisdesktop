@@ -175,16 +175,17 @@ class ConfirmedSpeechStart(BaseUserTurnStartStrategy):
     1. dip George (if `duck_on_speech`) and send `user_speaking on`;
     2. if the speech is still going `barge_in_after_ms` later (of microphone sound, which is
        time as the microphone delivers it): fade George out over
-       `stop_fade_ms`, stop him (`barge_in`: the path `stop` takes, then `interrupted {turn}`),
-       and start the turn. The recogniser's segment began at the detector's start, with its
+       `stop_fade_ms`, stop him (`barge_in`: the path `stop` takes, then `interrupted {turn}`,
+       sent even if he has gone quiet meanwhile), and start the turn. The recogniser's segment began at the detector's start, with its
        pre-roll, so the first word is in the turn;
     3. if it ends first: recover (`resume_if_false_alarm`), no turn, `user_speaking off`.
 
     "Still going" is what the detector hears at that moment: if it is in a run of silence then
     (its STOPPING state) the decision waits for its verdict, so a sound that ended a moment
     before is not taken for speech that goes on. Speech that began while George spoke stays
-    under this rule if he finishes meanwhile; confirmed after he has gone quiet, the turn starts
-    with nothing to interrupt. The turn itself is Pipecat's: started with
+    under this rule if he finishes meanwhile; confirmed after he has gone quiet (or after the
+    app's own `stop`), nothing is left to stop, but `interrupted` is still sent for his turn
+    (R33), so the app knows the words began over him. The turn itself is Pipecat's: started with
     `report_user_turn_started` and never with Pipecat's own interruption (George is stopped where
     the app's `stop` enters, after the hearing half).
     """
@@ -320,12 +321,14 @@ class ConfirmedSpeechStart(BaseUserTurnStartStrategy):
 
     async def _commit(self) -> None:
         self._settle(keep=True)
+        # The speech began over George (rules 1 to 3), so the app is always told (R33): even if
+        # he has gone quiet since and nothing is left to stop, his last words may be in it.
+        self.stats["interruptions"] += 1
         if self._voice.speaking():
-            self.stats["interruptions"] += 1
             self._voice.stopping()
-            await self._barge_in()
         else:
-            self._voice.resume(0)
+            self._voice.resume(0)  # nothing to fade: the gain goes straight back to 1.0
+        await self._barge_in()
         took = int((self._clock() - self._since) * 1000)
         logger.info(f"talk-over: turn started {took} ms after the speech was detected")
         await self.report_user_turn_started()

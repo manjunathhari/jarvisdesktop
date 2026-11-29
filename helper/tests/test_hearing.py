@@ -742,7 +742,9 @@ async def test_a_pause_at_the_decision_waits_for_the_detectors_verdict(monkeypat
         await rig.speaker.close()
 
 
-async def test_speech_confirmed_after_george_has_finished_interrupts_nothing():
+async def test_speech_begun_over_george_and_confirmed_after_he_finished_still_reports_interrupted():
+    """R33: the speech began over George, so the app is told (`interrupted`, before `heard`)
+    even though nothing is left to stop: George's own last words could be in it."""
     settings = settings_with(talk_over=talk_over(barge_in_after_ms=700))
     rig = await TalkRig(tts=FakeTTS(seconds=0.6)).start(settings)
     try:
@@ -753,11 +755,17 @@ async def test_speech_confirmed_after_george_has_finished_interrupts_nothing():
         await rig.play(tone(1500, 12000) + quiet(300))
         await wait_for(lambda: rig.heard(), timeout=5)
         await asyncio.sleep(0.2)
-        assert rig.levels() == [0.3, 1.0]
-        assert rig.of("interrupted") == []  # nothing was interrupted
+        assert rig.levels() == [0.3, 1.0]  # nothing to fade: the gain went straight back
+        assert rig.of("interrupted") == [9]  # once, for the turn he was speaking
+        kinds = [e[0] for e in rig.events if e[0] != "speaking"]
+        assert kinds == ["user_speaking", "interrupted", "heard", "user_speaking"]
         assert rig.heard() == ["fresh words"] and rig.of("user_speaking") == [True, False]
         assert rig.of("speaking") == [True, False]
+        await rig.speaker.say(9, "A late sentence of that reply.")  # dropped, as after any
+        await asyncio.sleep(0.5)
+        assert rig.of("speaking") == [True, False]
         await rig.next_reply_is_at_full_volume(10)
+        assert rig.of("interrupted") == [9]
     finally:
         await rig.speaker.close()
 
@@ -813,7 +821,8 @@ async def test_a_stop_from_the_app_during_the_stop_fade_silences_at_once():
         await wait_for(lambda: rig.heard(), timeout=5)
         await asyncio.sleep(0.2)
         assert [t for t, a in rig.sink.chunks if t > stopped_at + 0.3] == []
-        assert rig.of("interrupted") == []  # the app stopped him; the rule interrupted nothing
+        # R33: the speech began over him, so it is reported, though the app had stopped him.
+        assert rig.of("interrupted") == [6]
         assert rig.heard() == ["fresh words"] and rig.of("user_speaking") == [True, False]
         await rig.next_reply_is_at_full_volume(7)
     finally:
@@ -1060,8 +1069,10 @@ async def test_a_cough_transcribed_past_the_bounded_wait_still_goes_nowhere(monk
 
 
 async def test_after_the_apps_stop_the_rule_never_counts_george_as_speaking_whatever_the_order():
-    """The app's `stop` during the stop-fade: the turn starts with no `interrupted` even if the
-    output takes the interruption only after the fade has ended (the order is forced)."""
+    """The app's `stop` during the stop-fade: the rule does not take George for speaking (nothing
+    is held, the gain is back at 1.0 for his next reply) even if the output takes the
+    interruption only after the fade has ended (the order is forced). `interrupted` is still
+    sent once (R33): the speech began over him."""
     settings = settings_with(talk_over=talk_over(stop_fade_ms=100))
     rig = await TalkRig(tts=FakeTTS(seconds=3.0)).start(settings)
     sink_process = rig.sink.process_frame
@@ -1082,7 +1093,8 @@ async def test_after_the_apps_stop_the_rule_never_counts_george_as_speaking_what
         await wait_for(lambda: rig.heard(), timeout=5)
         await wait_for(lambda: rig.of("speaking") == [True, False], timeout=5)
         await asyncio.sleep(0.2)
-        assert rig.of("interrupted") == []  # the app stopped him; the rule interrupted nothing
+        # R33: the speech began over him, so it is reported, though the app had stopped him.
+        assert rig.of("interrupted") == [6]
         assert rig.heard() == ["fresh words"] and balanced(rig.of("user_speaking"))
         await rig.next_reply_is_at_full_volume(7)
     finally:
