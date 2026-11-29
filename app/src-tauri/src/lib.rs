@@ -254,7 +254,12 @@ fn on_heard(hub: &HearingHub, text: String, by: HeardBy) {
             (text.trim().to_string(), may_decide)
         }
     };
-    tracing::debug!(%text, "heard");
+    tracing::debug!(chars = text.chars().count(), "heard");
+    if !may_decide && approvals::is_open_decision(&ctx.node, &text) {
+        // Perhaps George's own "approve" (R29): decided by nobody, and no paid request either.
+        tracing::info!("spoken_decision_held_back");
+        return;
+    }
     if may_decide {
         let (app, voice) = (ctx.app.clone(), ctx.voice.clone());
         if approvals::take_spoken_decision(&ctx.node, &text, true, move |line| {
