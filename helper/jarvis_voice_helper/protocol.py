@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass
 from typing import Protocol
 
 PROTOCOL_VERSION = 2
-HELPER_VERSION = "1.0.0"
+HELPER_VERSION = "2.0.0"
 
 BAD_HELLO = "bad_hello"
 MODEL_MISSING = "model_missing"

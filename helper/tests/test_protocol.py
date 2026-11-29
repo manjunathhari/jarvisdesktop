@@ -63,7 +63,7 @@ def test_helper_to_app_messages_encode_exactly():
     assert json.loads(protocol.encode(Ready(voice="bm_george"))) == {
         "type": "ready",
         "protocol": 2,
-        "helper_version": "1.0.0",
+        "helper_version": "2.0.0",
         "voice": "bm_george",
         "listens": False,
     }
@@ -240,3 +240,12 @@ def test_listen_parses_strictly():
     assert protocol.parse('{"type":"listen","on":"true"}') is None
     assert protocol.parse('{"type":"listen"}') is None
     assert json.loads(protocol.encode(Listen(on=True))) == {"type": "listen", "on": True}
+
+
+def test_helper_version_matches_pyproject():
+    import tomllib
+    from pathlib import Path
+
+    pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
+    declared = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"]
+    assert protocol.HELPER_VERSION == declared == "2.0.0"

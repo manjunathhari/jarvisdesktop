@@ -86,7 +86,7 @@ async def test_ready_follows_hello_then_say_reaches_the_speaker():
     assert out[0] == {
         "type": "ready",
         "protocol": 2,
-        "helper_version": "1.0.0",
+        "helper_version": "2.0.0",
         "voice": "bm_george",
         "listens": False,
     }
@@ -327,7 +327,7 @@ async def test_a_listening_helper_says_so_and_sends_what_it_heard_in_order():
         {
             "type": "ready",
             "protocol": 2,
-            "helper_version": "1.0.0",
+            "helper_version": "2.0.0",
             "voice": "bm_george",
             "listens": True,
         },

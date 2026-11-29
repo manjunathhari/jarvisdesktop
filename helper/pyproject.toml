@@ -1,6 +1,6 @@
 [project]
 name = "jarvis-voice-helper"
-version = "1.0.0"
+version = "2.0.0"
 description = "JARVIS voice helper: speaks text for the desktop app over JSON lines on stdin/stdout"
 requires-python = ">=3.12"
 dependencies = [
