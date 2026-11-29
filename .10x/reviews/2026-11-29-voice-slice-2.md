@@ -11,7 +11,7 @@ Date: 28 to 29 November 2026. Branch `voice-slice-2`, head `4a3936b`, from `main
 ## Where the branch stands
 - 63 commits from `main` (`16b4b16..4a3936b`): the plan, Tasks 1 to 9, the final fix wave and the helper pin.
 - `main` was `16b4b16` at the start of the final review (ledger, 29 Nov 16:12) and nothing has been merged into the branch since.
-- CI on the fix-wave head `61350bb`: CI run 46263301059, Voice helper run 46263301045, Server run 46263301053, all green. CI on `4a3936b` had not finished when this record was written.
+- CI on the fix-wave head `61350bb`: CI run 46263301059, Voice helper run 46263301045, Server run 46263301053, all green. CI on the pin commit `4a3936b`: CI run 46281576437, green (the commit changes no helper file, so the Voice helper workflow did not run for it).
 - NOT merged to `main`. NO installer built. NOT installed. The live check on Manj's PC is pending. Each needs his go-ahead.
 
 ## How it was reviewed
