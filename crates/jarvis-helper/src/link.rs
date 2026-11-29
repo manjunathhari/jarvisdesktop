@@ -22,9 +22,13 @@ pub enum LinkEvent {
     UserSpeaking(bool),
     /// What the user said: one line, never empty. Never log it.
     Heard(String),
-    /// The helper stopped the reply `turn` because the user talked over it. Only the bridge's
-    /// current turn gets through (an older one is dropped: the app has moved on).
+    /// The helper stopped the reply `turn` because the user talked over it, and `turn` is the
+    /// bridge's current turn.
     Interrupted(u64),
+    /// An `interrupted` for a turn that is not the bridge's current one (R25: the app has moved
+    /// on). Reported in its place in the order (R31) so that the `heard` after it is known to
+    /// follow an interruption; it must not retire the app's newer reply.
+    StaleInterrupted(u64),
     Error {
         code: String,
         message: String,
@@ -53,6 +57,7 @@ impl std::fmt::Debug for LinkEvent {
                 .field("chars", &text.chars().count())
                 .finish(),
             Self::Interrupted(turn) => f.debug_tuple("Interrupted").field(turn).finish(),
+            Self::StaleInterrupted(turn) => f.debug_tuple("StaleInterrupted").field(turn).finish(),
             Self::Error { code, message } => f
                 .debug_struct("Error")
                 .field("code", code)
@@ -158,6 +163,8 @@ impl HelperLink {
                 FromHelper::Interrupted { turn } => {
                     if self.note_interrupted(turn) {
                         on_event(LinkEvent::Interrupted(turn));
+                    } else {
+                        on_event(LinkEvent::StaleInterrupted(turn));
                     }
                 }
                 FromHelper::Error { code, message } => on_event(LinkEvent::Error { code, message }),
@@ -185,8 +192,9 @@ impl HelperLink {
         true
     }
 
-    /// Apply an `interrupted` line. Returns false for any turn but the current one: the app has
-    /// already stopped that reply (and may be on a newer one). An interruption ends the speech,
+    /// Apply an `interrupted` line. Returns false for any turn but the current one (it is then
+    /// reported as stale and changes nothing here): the app has already stopped that reply (and
+    /// may be on a newer one). An interruption ends the speech,
     /// so the bridge is no longer speaking whether or not `speaking off` follows.
     fn note_interrupted(&self, turn: u64) -> bool {
         let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
@@ -639,13 +647,14 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_for_the_current_turn_is_delivered_and_an_old_one_is_dropped() {
+    fn interrupted_for_the_current_turn_is_current_and_an_old_one_is_stale() {
         let mut r = rig();
-        // turn 0 is current: delivered
+        // turn 0 is current: delivered as current
         assert_eq!(feed(&mut r, &[INT0]), vec![LinkEvent::Interrupted(0)]);
         // the app stops that reply: now turn 1
         r.voice.stop();
-        // a repeat for turn 0, or one for a turn that never was, is stale or wrong: dropped
+        // a repeat for turn 0, or one for a turn that never was, is stale or wrong: it never
+        // looks current (R25), but it is still reported, in order (R31)
         let seen = feed(
             &mut r,
             &[
@@ -654,7 +663,45 @@ mod tests {
                 r#"{"type":"interrupted","turn":1}"#,
             ],
         );
-        assert_eq!(seen, vec![LinkEvent::Interrupted(1)]);
+        assert_eq!(
+            seen,
+            vec![
+                LinkEvent::StaleInterrupted(0),
+                LinkEvent::StaleInterrupted(2),
+                LinkEvent::Interrupted(1)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_stale_interrupted_changes_nothing_in_the_bridge() {
+        let mut r = rig();
+        r.voice.stop(); // turn 1
+        let seen = feed(
+            &mut r,
+            &[
+                r#"{"type":"speaking","on":true,"turn":1}"#,
+                INT0,
+                r#"{"type":"heard","text":"approve"}"#,
+            ],
+        );
+        assert_eq!(
+            seen,
+            vec![
+                LinkEvent::Speaking(true),
+                LinkEvent::StaleInterrupted(0),
+                LinkEvent::Heard("approve".into())
+            ]
+        );
+        assert!(
+            r.voice.is_speaking(),
+            "a stale interruption does not end turn 1"
+        );
+        // turn 1 can still be interrupted
+        assert_eq!(
+            feed(&mut r, &[r#"{"type":"interrupted","turn":1}"#]),
+            vec![LinkEvent::Interrupted(1)]
+        );
     }
 
     #[test]
@@ -871,6 +918,10 @@ mod tests {
             "UserSpeaking(false)"
         );
         assert_eq!(format!("{:?}", LinkEvent::Interrupted(3)), "Interrupted(3)");
+        assert_eq!(
+            format!("{:?}", LinkEvent::StaleInterrupted(2)),
+            "StaleInterrupted(2)"
+        );
         assert_eq!(format!("{:?}", LinkEvent::Closed), "Closed");
         assert_eq!(
             format!(

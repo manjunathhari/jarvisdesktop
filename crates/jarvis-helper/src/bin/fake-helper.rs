@@ -10,7 +10,10 @@
 //! `--interrupt-on-say` (answers each `say` with `speaking` on, `interrupted`, `speaking` off,
 //! each carrying that `say`'s turn; with `--hear` as well, the `interrupted` is followed by
 //! `user_speaking` on, `heard` with the text, `user_speaking` off, as the real helper writes the
-//! words that talked over George). Every `listen` line it reads is reported on stderr as
+//! words that talked over George). `--interrupt-previous` does the same with the turn before the
+//! `say`'s (from the second `say` on), which the bridge holds as stale once the app has stopped
+//! that turn. `--hold-speaking` answers each `say` with `speaking` on only, and each `stop` with
+//! `speaking` off for that turn. Every `listen` line it reads is reported on stderr as
 //! `fake-helper got listen on` / `fake-helper got listen off`, so tests can see it arrive.
 
 use std::io::{BufRead, Write};
@@ -66,6 +69,9 @@ fn main() {
     let die = args.iter().any(|a| a == "--die-while-speaking");
     let listens = args.iter().any(|a| a == "--listens");
     let interrupt = args.iter().any(|a| a == "--interrupt-on-say");
+    let interrupt_previous = args.iter().any(|a| a == "--interrupt-previous");
+    let hold = args.iter().any(|a| a == "--hold-speaking");
+    let mut last_turn = 0;
     let hear = args
         .iter()
         .position(|a| a == "--hear")
@@ -89,17 +95,28 @@ fn main() {
             }
         } else if line.starts_with(r#"{"type":"say""#) {
             let turn = num_field(&line, "turn").unwrap_or(0);
+            last_turn = turn;
             out(&format!(r#"{{"type":"speaking","on":true,"turn":{turn}}}"#));
             if die {
                 std::process::exit(1);
             }
-            if interrupt {
-                out(&format!(r#"{{"type":"interrupted","turn":{turn}}}"#));
+            if hold {
+                continue;
+            }
+            let interrupted = if interrupt {
+                Some(turn)
+            } else if interrupt_previous && turn > 0 {
+                Some(turn - 1)
+            } else {
+                None
+            };
+            if let Some(t) = interrupted {
+                out(&format!(r#"{{"type":"interrupted","turn":{t}}}"#));
             }
             out(&format!(
                 r#"{{"type":"speaking","on":false,"turn":{turn}}}"#
             ));
-            if let (true, true, Some(text)) = (interrupt, listens, &hear) {
+            if let (true, true, Some(text)) = (interrupted.is_some(), listens, &hear) {
                 out(r#"{"type":"user_speaking","on":true}"#);
                 out(&format!(r#"{{"type":"heard","text":"{text}"}}"#));
                 out(r#"{"type":"user_speaking","on":false}"#);
@@ -114,6 +131,12 @@ fn main() {
                 out(r#"{"type":"user_speaking","on":true}"#);
                 out(&format!(r#"{{"type":"heard","text":"{text}"}}"#));
                 out(r#"{"type":"user_speaking","on":false}"#);
+            }
+        } else if line.starts_with(r#"{"type":"stop""#) {
+            if hold {
+                out(&format!(
+                    r#"{{"type":"speaking","on":false,"turn":{last_turn}}}"#
+                ));
             }
         } else if line.starts_with(r#"{"type":"shutdown""#) {
             break;

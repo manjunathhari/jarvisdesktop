@@ -122,9 +122,10 @@ fn start(args: &[&str], id: u64) -> Rig {
     let shared = app.clone();
     let on_event = Box::new(move |ev: LinkEvent| match ev {
         LinkEvent::Ready { listens, .. } => drop(ready_tx.send(listens)),
-        LinkEvent::Interrupted(_) => {
+        LinkEvent::Interrupted(_) | LinkEvent::StaleInterrupted(_) => {
+            let current = matches!(ev, LinkEvent::Interrupted(_));
             let mut a = shared.lock().unwrap();
-            if a.router.interrupted(id) {
+            if a.router.interrupted(id, current) {
                 a.core.send(Core::Interrupted).unwrap();
             }
         }
@@ -197,6 +198,19 @@ impl Rig {
                 return;
             }
         }
+    }
+
+    /// The app's `UiEvent::StopSpeaking`: whether the helper is speaking is read before `stop`.
+    fn stop_speaking(&self) {
+        let voice = self.running.as_ref().unwrap().voice.clone();
+        {
+            let mut a = self.app.lock().unwrap();
+            let speaking = a.voice.as_ref().is_some_and(|v| v.is_speaking());
+            if let (true, Some(g)) = (speaking, a.router.helper()) {
+                a.router.stopped_while_speaking(g);
+            }
+        }
+        voice.stop();
     }
 
     fn ears_command(&self) -> bool {
@@ -318,5 +332,93 @@ fn a_helper_that_does_not_listen_leaves_the_hearing_to_the_ears() {
         "no `listen` line for a helper that cannot listen"
     );
     assert!(rig.ears_command());
+    rig.quiet();
+}
+
+/// Wake, hear one request, then the reply.
+fn into_a_reply(rig: &Rig, said: &str) {
+    rig.hand_over(1);
+    assert_eq!(rig.next_core(), Core::TalkOver(true));
+    rig.mode(Mode::Listening);
+    rig.got_listen(true);
+    assert_eq!(
+        rig.next_core(),
+        Core::Utterance {
+            text: said.into(),
+            may_decide: true
+        }
+    );
+    rig.mode(Mode::Thinking);
+}
+
+#[test]
+fn a_heard_after_a_stale_interruption_may_not_decide_and_nothing_is_passed_on() {
+    let rig = start(
+        &["--listens", "--hear", "approve", "--interrupt-previous"],
+        1,
+    );
+    into_a_reply(&rig, "approve");
+    let voice = rig.running.as_ref().unwrap().voice.clone();
+    voice.speak("One."); // turn 0: no interruption
+    voice.stop(); // the app moved on (a tap, a local "stop"): turn 1
+    voice.speak("Two."); // the helper interrupts turn 0, which is stale now
+    assert_eq!(
+        rig.next_core(),
+        Core::Utterance {
+            text: "approve".into(),
+            may_decide: false
+        },
+        "no Interrupted before it: a stale one is not passed on"
+    );
+    rig.quiet();
+    // one heard cleared it
+    rig.mode(Mode::Idle);
+    rig.got_listen(false);
+    rig.mode(Mode::Listening);
+    rig.got_listen(true);
+    assert_eq!(
+        rig.next_core(),
+        Core::Utterance {
+            text: "approve".into(),
+            may_decide: true
+        }
+    );
+    rig.quiet();
+}
+
+#[test]
+fn a_heard_after_the_app_stopped_george_mid_word_may_not_decide() {
+    let rig = start(&["--listens", "--hear", "approve", "--hold-speaking"], 1);
+    into_a_reply(&rig, "approve");
+    let voice = rig.running.as_ref().unwrap().voice.clone();
+    voice.speak("Shall I approve it?");
+    let deadline = std::time::Instant::now() + WAIT;
+    while !voice.is_speaking() {
+        assert!(std::time::Instant::now() < deadline, "speaking in time");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    rig.stop_speaking();
+    rig.mode(Mode::Idle);
+    rig.got_listen(false);
+    rig.mode(Mode::Listening);
+    rig.got_listen(true);
+    assert_eq!(
+        rig.next_core(),
+        Core::Utterance {
+            text: "approve".into(),
+            may_decide: false
+        }
+    );
+    // a stop while George is quiet holds nothing back
+    rig.stop_speaking();
+    rig.mode(Mode::Idle);
+    rig.mode(Mode::Listening);
+    assert_eq!(
+        rig.next_core(),
+        Core::Utterance {
+            text: "approve".into(),
+            may_decide: true
+        }
+    );
     rig.quiet();
 }

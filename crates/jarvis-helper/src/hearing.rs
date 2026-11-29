@@ -92,7 +92,9 @@ struct Helper {
 ///
 /// It also routes the current helper's `interrupted` and `heard` ([`HearingRouter::interrupted`],
 /// [`HearingRouter::heard`]): a helper that is not the current one never gets through, and the
-/// first `heard` after an `interrupted` may not decide a spoken approval (R29).
+/// first `heard` after an `interrupted` (current or stale) or after George was stopped while
+/// speaking ([`HearingRouter::stopped_while_speaking`]) may not decide a spoken approval (R29,
+/// R31).
 #[derive(Debug, Clone)]
 pub struct HearingRouter {
     mode: Mode,
@@ -101,8 +103,8 @@ pub struct HearingRouter {
     helper: Option<Helper>,
     /// What the coordinator was last told about talk-over; it starts off.
     core_talk_over: bool,
-    /// The current helper reported `interrupted` and no `heard` has gone to the coordinator
-    /// since.
+    /// The current helper reported `interrupted` (current or stale), or George was stopped
+    /// while it reported him speaking, and no `heard` has gone to the coordinator since.
     after_interruption: bool,
 }
 
@@ -198,20 +200,36 @@ impl HearingRouter {
         self.update()
     }
 
-    /// The helper of `generation` reported `interrupted`. True: pass it on to the coordinator
-    /// (`Event::Interrupted`); false: that helper is not the current one, drop it.
-    pub fn interrupted(&mut self, generation: u64) -> bool {
+    /// The helper of `generation` reported `interrupted`; `current` is the bridge's verdict on
+    /// its turn (R25). Any interruption from the current helper, current or stale, holds back
+    /// the next `heard` from deciding an approval (R31). True: pass it on to the coordinator
+    /// (`Event::Interrupted`), which happens only for a current one from the current helper; a
+    /// stale one must not retire a newer reply.
+    pub fn interrupted(&mut self, generation: u64, current: bool) -> bool {
         if self.helper() != Some(generation) {
             return false;
         }
         self.after_interruption = true;
-        true
+        current
+    }
+
+    /// The app is stopping George while the helper of `generation` reports him speaking (read
+    /// before the stop). The helper then sends no `interrupted`, and the `heard` that follows
+    /// may still be his echo: it may not decide an approval (R31). Nothing happens unless that
+    /// helper is the current one and listens.
+    pub fn stopped_while_speaking(&mut self, generation: u64) {
+        if self
+            .helper
+            .is_some_and(|h| h.generation == generation && h.listens)
+        {
+            self.after_interruption = true;
+        }
     }
 
     /// The helper of `generation` heard something. `None`: drop it (that helper is not the
     /// current one, or it is not meant to be listening now). `Some(may_decide)`: pass it on;
-    /// `may_decide` is false for the first `heard` after an `interrupted` (it may be George's
-    /// own word), and that `heard` clears the flag.
+    /// `may_decide` is false for the first `heard` after an `interrupted` (current or stale) or
+    /// a stop while he spoke (it may be George's own word), and that `heard` clears the flag.
     pub fn heard(&mut self, generation: u64) -> Option<bool> {
         if self.helper() != Some(generation) || !self.hearing().helper {
             return None;
@@ -522,7 +540,7 @@ mod tests {
         assert_eq!(r.helper_gone(1), Update::default());
         assert_eq!(r.hearing(), before);
         assert_eq!(r.helper(), Some(2));
-        assert!(!r.interrupted(1));
+        assert!(!r.interrupted(1, true));
         assert_eq!(r.heard(1), None);
         assert_eq!(r.heard(2), Some(true), "the stale interrupted set nothing");
     }
@@ -541,12 +559,12 @@ mod tests {
         let mut r = ears_only(true);
         r.set_mode(Mode::Thinking);
         r.helper_ready(1, true);
-        assert!(r.interrupted(1));
+        assert!(r.interrupted(1, true));
         assert_eq!(r.heard(1), Some(false));
         assert_eq!(r.heard(1), Some(true), "only the first one");
         // two interruptions before a heard: still just one heard is held back
-        assert!(r.interrupted(1));
-        assert!(r.interrupted(1));
+        assert!(r.interrupted(1, true));
+        assert!(r.interrupted(1, true));
         assert_eq!(r.heard(1), Some(false));
         assert_eq!(r.heard(1), Some(true));
     }
@@ -556,12 +574,12 @@ mod tests {
         let mut r = ears_only(true);
         r.set_mode(Mode::Listening);
         r.helper_ready(1, true);
-        assert!(r.interrupted(1));
+        assert!(r.interrupted(1, true));
         r.helper_gone(1);
         r.helper_ready(2, true);
         assert_eq!(r.heard(2), Some(true));
         // and a replacement without a `gone` first
-        assert!(r.interrupted(2));
+        assert!(r.interrupted(2, true));
         r.helper_ready(3, true);
         assert_eq!(r.heard(3), Some(true));
     }
@@ -571,7 +589,7 @@ mod tests {
         let mut r = ears_only(true);
         r.helper_ready(1, true);
         r.set_mode(Mode::Thinking);
-        assert!(r.interrupted(1));
+        assert!(r.interrupted(1, true));
         for m in [Mode::Idle, Mode::MicOff] {
             r.set_mode(m);
             assert_eq!(r.heard(1), None, "{m:?}");
@@ -704,7 +722,8 @@ mod tests {
                         a.apply(u);
                     }
                     _ => {
-                        r.interrupted(generation);
+                        r.interrupted(generation, next(2) == 0);
+                        r.stopped_while_speaking(generation);
                         r.heard(generation);
                     }
                 }
@@ -733,10 +752,11 @@ mod tests {
         }
     }
 
-    /// The bridge drops an `interrupted` for a turn that is not its current one (R25): such a
-    /// line never reaches the router, so the `heard` after it may still decide.
+    /// The bridge marks an `interrupted` for a turn that is not its current one as stale (R25)
+    /// and still reports it (R31): it is not passed on, but the `heard` after it may not decide.
+    /// (Before R31 this test asserted that heard was `Some(true)`: that was the wrong rule.)
     #[test]
-    fn an_interrupted_the_bridge_drops_as_stale_never_reaches_the_router() {
+    fn a_stale_interrupted_from_the_bridge_holds_the_next_heard_back_and_is_not_passed_on() {
         use crate::link::{HelperLink, HelperVoice, LinkEvent};
         use jarvis_core::Speaks;
         use std::io::Write;
@@ -757,7 +777,12 @@ mod tests {
             Box::new(move |ev| {
                 let mut r = shared.lock().unwrap();
                 let routed = match ev {
-                    LinkEvent::Interrupted(_) => Some(format!("interrupted {}", r.interrupted(1))),
+                    LinkEvent::Interrupted(_) => {
+                        Some(format!("interrupted {}", r.interrupted(1, true)))
+                    }
+                    LinkEvent::StaleInterrupted(_) => {
+                        Some(format!("stale interrupted {}", r.interrupted(1, false)))
+                    }
                     LinkEvent::Heard(_) => Some(format!("heard {:?}", r.heard(1))),
                     _ => None,
                 };
@@ -768,14 +793,84 @@ mod tests {
         );
         let voice = HelperVoice::new(link);
         voice.stop(); // the app stopped turn 0: the bridge is on turn 1
-        writeln!(helper_out, r#"{{"type":"interrupted","turn":0}}"#).unwrap();
-        writeln!(helper_out, r#"{{"type":"heard","text":"approve"}}"#).unwrap();
         let wait = std::time::Duration::from_secs(10);
-        assert_eq!(seen.recv_timeout(wait).unwrap(), "heard Some(true)");
-        // the current turn's interrupted does get through, and holds the next heard back
-        writeln!(helper_out, r#"{{"type":"interrupted","turn":1}}"#).unwrap();
-        writeln!(helper_out, r#"{{"type":"heard","text":"approve"}}"#).unwrap();
-        assert_eq!(seen.recv_timeout(wait).unwrap(), "interrupted true");
-        assert_eq!(seen.recv_timeout(wait).unwrap(), "heard Some(false)");
+        for (line, want) in [
+            (
+                r#"{"type":"interrupted","turn":0}"#,
+                "stale interrupted false",
+            ),
+            (r#"{"type":"heard","text":"approve"}"#, "heard Some(false)"),
+            (r#"{"type":"heard","text":"approve"}"#, "heard Some(true)"),
+            (r#"{"type":"interrupted","turn":1}"#, "interrupted true"),
+            (r#"{"type":"heard","text":"approve"}"#, "heard Some(false)"),
+            (r#"{"type":"heard","text":"approve"}"#, "heard Some(true)"),
+        ] {
+            writeln!(helper_out, "{line}").unwrap();
+            assert_eq!(seen.recv_timeout(wait).unwrap(), want, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_stale_interruption_holds_back_one_heard_and_is_not_passed_on() {
+        let mut r = ears_only(true);
+        r.set_mode(Mode::Thinking);
+        r.helper_ready(1, true);
+        assert!(!r.interrupted(1, false), "a stale one is never passed on");
+        assert_eq!(r.heard(1), Some(false));
+        assert_eq!(r.heard(1), Some(true), "one heard clears it");
+        // a restart clears it too
+        assert!(!r.interrupted(1, false));
+        r.helper_gone(1);
+        r.helper_ready(2, true);
+        assert_eq!(r.heard(2), Some(true));
+        assert!(!r.interrupted(2, false));
+        r.helper_ready(3, true);
+        assert_eq!(r.heard(3), Some(true));
+        // from a superseded helper: nothing
+        assert!(!r.interrupted(2, false));
+        assert!(!r.interrupted(2, true));
+        assert_eq!(r.heard(3), Some(true));
+    }
+
+    #[test]
+    fn stopping_a_speaking_listening_helper_holds_back_the_next_heard() {
+        let mut r = ears_only(true);
+        r.set_mode(Mode::Thinking);
+        r.helper_ready(1, true);
+        r.stopped_while_speaking(1);
+        r.set_mode(Mode::Listening);
+        assert_eq!(r.heard(1), Some(false));
+        assert_eq!(r.heard(1), Some(true));
+        // a restart clears it
+        r.stopped_while_speaking(1);
+        r.helper_ready(2, true);
+        assert_eq!(r.heard(2), Some(true));
+    }
+
+    #[test]
+    fn stopping_changes_nothing_without_a_current_listening_helper() {
+        // no helper
+        let mut r = ears_only(true);
+        r.set_mode(Mode::Listening);
+        r.stopped_while_speaking(1);
+        r.helper_ready(1, true);
+        assert_eq!(r.heard(1), Some(true));
+        // a helper that does not listen (its heard never gets through; the flag stays clear
+        // for the listening helper that follows without a restart in between)
+        let mut r = ears_only(true);
+        r.set_mode(Mode::Listening);
+        r.helper_ready(1, false);
+        let before = r.clone();
+        r.stopped_while_speaking(1);
+        assert!(!r.after_interruption);
+        assert_eq!(format!("{r:?}"), format!("{before:?}"));
+        // a superseded generation
+        let mut r = ears_only(true);
+        r.set_mode(Mode::Listening);
+        r.helper_ready(1, true);
+        r.helper_ready(2, true);
+        r.stopped_while_speaking(1);
+        assert_eq!(r.heard(2), Some(true));
+        assert_eq!(r.heard(1), None);
     }
 }
