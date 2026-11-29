@@ -231,7 +231,8 @@ pub struct Coordinator {
     timer_id: u64,
     video_skips: u8,
     /// The current turn: issued when a `Think` is emitted, current until the next `Think` or
-    /// until an interruption abandons it. 0 when there is none; 0 never matches a brain event.
+    /// until `Event::Interrupted` (any mode) or a talk-over utterance retires it. 0 when there is
+    /// none; 0 never matches a brain event.
     turn: u64,
     /// The last turn number issued.
     turns_issued: u64,
@@ -411,6 +412,9 @@ impl Coordinator {
             Event::Interrupted => {
                 // Always: the voice helper moves on to its next turn on this stop.
                 self.own_voice_armed = true;
+                // Talked over: nothing more of that reply is said, in any mode (R21(b)). Its
+                // late action results still update the screen (`ActionDone`).
+                self.turn = 0;
                 match self.mode {
                     Mode::Thinking => self.abandon_turn(&mut fx),
                     Mode::Listening => {
@@ -1119,16 +1123,55 @@ mod tests {
         assert_eq!(c.mode(), Mode::Idle);
     }
 
+    /// A coordinator in `FollowUp` after turn 1 finished; returns it with the follow-up timer.
+    fn finished_turn() -> (Coordinator, u64) {
+        let mut c = Coordinator::new("Manj");
+        c.step(Event::Utterance("news".into()));
+        let id = timer_of(&c.step(Event::BrainDone { turn: 1 }), Timer::FollowUp).unwrap();
+        assert_eq!(c.mode(), Mode::FollowUp);
+        (c, id)
+    }
+
+    /// Turn 1 was retired: its late result updates the screen but says and starts nothing.
+    fn assert_turn_1_retired(c: &mut Coordinator) {
+        let fx = c.step(Event::ActionDone {
+            output: news_output(),
+            depth: 0,
+            turn: 1,
+        });
+        assert!(
+            fx.iter()
+                .any(|e| matches!(e, Effect::Screen(v) if v.panels.len() == 1)),
+            "{fx:?}"
+        );
+        assert!(spoken(&fx).is_empty(), "{fx:?}");
+        assert!(dispatched(&fx).is_empty(), "{fx:?}");
+        assert!(c
+            .step(Event::ActionFailed {
+                turn: 1,
+                message: "There's no story number nine on screen.".into(),
+            })
+            .is_empty());
+    }
+
     #[test]
     fn interrupted_outside_thinking_only_stops_the_voice() {
-        // Idle.
-        let mut c = Coordinator::new("Manj");
+        // Idle (turn 1 finished, follow-up window closed).
+        let (mut c, id) = finished_turn();
+        c.step(Event::Timeout {
+            timer: Timer::FollowUp,
+            id,
+        });
+        assert_eq!(c.mode(), Mode::Idle);
         assert_eq!(c.step(Event::Interrupted), vec![Effect::StopSpeaking]);
         assert_eq!(c.mode(), Mode::Idle);
+        assert_turn_1_retired(&mut c);
 
-        // Listening: the listen timer starts again, so the words that follow aren't cut off.
-        let mut c = Coordinator::new("Manj");
+        // Listening (woken after turn 1): the listen timer starts again, so the words that
+        // follow aren't cut off.
+        let (mut c, _) = finished_turn();
         let old = timer_of(&c.step(Event::Wake { hour: 9 }), Timer::Listen).unwrap();
+        assert_eq!(c.mode(), Mode::Listening);
         let fx = c.step(Event::Interrupted);
         assert_eq!(stops(&fx), 1);
         assert!(think_of(&fx).is_none() && spoken(&fx).is_empty());
@@ -1140,11 +1183,10 @@ mod tests {
             id: old,
         });
         assert_eq!(c.mode(), Mode::Listening, "the old timer is stale");
+        assert_turn_1_retired(&mut c);
 
         // FollowUp: the follow-up timer starts again.
-        let mut c = Coordinator::new("Manj");
-        c.step(Event::Utterance("news".into()));
-        let old = timer_of(&c.step(Event::BrainDone { turn: 1 }), Timer::FollowUp).unwrap();
+        let (mut c, old) = finished_turn();
         let fx = c.step(Event::Interrupted);
         assert_eq!(stops(&fx), 1);
         assert!(think_of(&fx).is_none() && spoken(&fx).is_empty());
@@ -1152,12 +1194,58 @@ mod tests {
         let new = timer_of(&fx, Timer::FollowUp).expect("follow-up timer restarted");
         assert_ne!(new, old);
         assert_eq!(c.mode(), Mode::FollowUp);
+        assert_turn_1_retired(&mut c);
 
         // MicOff.
-        let mut c = Coordinator::new("Manj");
+        let (mut c, _) = finished_turn();
         c.step(Event::Utterance("stop listening".into()));
         assert_eq!(c.step(Event::Interrupted), vec![Effect::StopSpeaking]);
         assert_eq!(c.mode(), Mode::MicOff);
+        assert_turn_1_retired(&mut c);
+    }
+
+    #[test]
+    fn after_being_talked_over_in_follow_up_a_late_action_result_says_nothing() {
+        let mut c = Coordinator::new("Manj");
+        c.step(Event::Utterance("bring me the news".into()));
+        c.step(Event::BrainSpeech {
+            turn: 1,
+            text: "Here you are.".into(),
+        });
+        c.step(Event::BrainAction {
+            turn: 1,
+            action: Action::new("show_news", json!({})),
+        });
+        c.step(Event::BrainDone { turn: 1 });
+        assert_eq!(c.mode(), Mode::FollowUp);
+        c.step(Event::Interrupted);
+        assert_eq!(c.mode(), Mode::FollowUp);
+        let fx = c.step(Event::ActionDone {
+            output: news_output(),
+            depth: 0,
+            turn: 1,
+        });
+        assert!(fx
+            .iter()
+            .any(|e| matches!(e, Effect::Screen(v) if v.panels.len() == 1)));
+        assert_eq!(c.screen().card(1).unwrap().title, "Monsoon arrives");
+        assert!(spoken(&fx).is_empty(), "{fx:?}");
+        assert!(dispatched(&fx).is_empty(), "{fx:?}");
+        // The reply already remembered stays in history.
+        let (_, _, history) = think_of(&c.step(Event::Utterance("open one".into()))).unwrap();
+        assert_eq!(
+            history,
+            vec![
+                Turn {
+                    role: Role::User,
+                    text: "bring me the news".into()
+                },
+                Turn {
+                    role: Role::Assistant,
+                    text: "Here you are.".into()
+                },
+            ]
+        );
     }
 
     #[test]
