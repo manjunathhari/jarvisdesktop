@@ -802,6 +802,42 @@ async def test_a_false_alarm_inside_an_open_turn_leaves_user_speaking_to_the_tur
         await rig.speaker.close()
 
 
+async def test_a_decision_in_the_tail_after_a_piece_cuts_the_rest_of_that_turn():
+    """R17: the decision lands in the 250 ms after a piece has ended while the turn's next piece
+    is still being made: `interrupted` follows `speaking off`, and that piece is never spoken."""
+
+    class SlowSecond(FakeTTS):
+        async def run_tts(self, text, context_id):
+            if self.sentences:
+                await asyncio.sleep(1.5)  # the next piece is still being made
+            async for frame in super().run_tts(text, context_id):
+                yield frame
+
+    rig = await TalkRig(tts=SlowSecond(seconds=0.8)).start(settings_with(talk_over=talk_over()))
+    try:
+        began = await rig.george_starts(6, "First piece.", "Second piece.")
+        # Timings from George's first sound: the first piece ends at 0.8 s, its tail at 1.05 s,
+        # the second piece cannot start before about 1.5 s. Speech fed from 0.309 s: detected at
+        # about 0.565 s (George sounding: rule 1), confirmed after 300 ms more of sound (about
+        # 0.865 s) and stopped after 60 ms more (about 0.925 s): 125 ms after the piece's end and
+        # 125 ms before the tail's, and about 575 ms before the second piece could start.
+        while time.monotonic() < began + 0.309:
+            await asyncio.sleep(0.002)
+        await rig.play(tone(1200, 12000) + quiet(300))
+        await wait_for(lambda: rig.heard(), timeout=5)
+        await asyncio.sleep(1.5)  # long enough for the second piece to have played, if it could
+        assert rig.of("interrupted") == [6]
+        kinds = [(e[0], e[1]) for e in rig.events if e[0] in ("speaking", "interrupted")]
+        assert kinds == [("speaking", True), ("speaking", False), ("interrupted", 6)]
+        assert LEVELS[1] not in [peak(a) for _, a in rig.sink.chunks]  # never spoken
+        assert rig.heard() == ["fresh words"]
+        assert balanced(rig.of("user_speaking")) and len(rig.of("user_speaking")) == 2
+        await rig.next_reply_is_at_full_volume(7)  # also: the gain is back at 1.0
+        assert rig.of("interrupted") == [6]
+    finally:
+        await rig.speaker.close()
+
+
 # --- listen off, max turn ---------------------------------------------------------------------
 
 
