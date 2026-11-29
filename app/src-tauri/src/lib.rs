@@ -16,6 +16,7 @@ use jarvis_core::action::Registry;
 use jarvis_core::brain::Brain;
 use jarvis_core::coordinator::{Event, Mode};
 use jarvis_core::runtime::{runtime, Handle, Ui, UiEvent};
+use jarvis_core::Speaks;
 use jarvis_helper::hearing::{HearingRouter, Update};
 use jarvis_helper::supervisor::{Supervisor, VoiceSlot};
 use jarvis_helper::HelperVoice;
@@ -149,6 +150,17 @@ impl HearingHub {
             jarvis.send(Event::TalkOver(on));
         }
     }
+
+    /// George is about to be stopped (`UiEvent::StopSpeaking`, before the voice's `stop`): if
+    /// the helper is the voice and speaking now, the next `heard` may not decide an approval
+    /// (R31; the router ignores a helper that does not listen). Takes only the hub's lock.
+    fn stopping(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let speaking = s.helper.as_ref().is_some_and(|h| h.is_speaking());
+        if let (true, Some(generation)) = (speaking, s.router.helper()) {
+            s.router.stopped_while_speaking(generation);
+        }
+    }
 }
 
 /// The voice helper's side of the hub (R28, R29). The `generation` is `voice_mode`'s: the
@@ -176,15 +188,16 @@ impl HearingHub {
         });
     }
 
-    /// The helper's `interrupted`, on its reader thread: straight into the coordinator's one
-    /// channel, before the `heard` that follows it on the same thread.
-    fn interrupted(&self, generation: u64) {
+    /// The helper's `interrupted` (`current`: for the bridge's current turn), on its reader
+    /// thread: a current one goes straight into the coordinator's one channel, before the
+    /// `heard` that follows it on the same thread; a stale one only holds that `heard` back.
+    fn interrupted(&self, generation: u64, current: bool) {
         let pass = self
             .state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .router
-            .interrupted(generation);
+            .interrupted(generation, current);
         if let (true, Some(jarvis)) = (pass, self.jarvis.get()) {
             jarvis.send(Event::Interrupted);
         }
@@ -282,6 +295,8 @@ impl Ui for TauriUi {
                 speak_or_caption(app, &self.voice, &s)
             }
             UiEvent::StopSpeaking => {
+                // Before the stop, and with no other lock held (R31).
+                self.hearing.stopping();
                 if let Some(v) = self.voice.lock().ok().as_deref().and_then(Option::as_ref) {
                     v.stop();
                 }

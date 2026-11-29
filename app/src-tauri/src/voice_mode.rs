@@ -155,7 +155,12 @@ fn on_event(
         }
         match ev {
             LinkEvent::Speaking(true) if shared.is_current(id) => shared.clock.sound(),
-            LinkEvent::Interrupted(_) if shared.is_current(id) => shared.hearing.interrupted(id),
+            LinkEvent::Interrupted(_) if shared.is_current(id) => {
+                shared.hearing.interrupted(id, true);
+            }
+            LinkEvent::StaleInterrupted(_) if shared.is_current(id) => {
+                shared.hearing.interrupted(id, false);
+            }
             LinkEvent::Heard(text) if shared.is_current(id) => shared.hearing.heard(id, text),
             LinkEvent::Closed => {
                 // The ears take the command listening back at once, before any restart.
@@ -172,7 +177,8 @@ fn on_event(
             | LinkEvent::Ready { .. }
             | LinkEvent::UserSpeaking(_)
             | LinkEvent::Heard(_)
-            | LinkEvent::Interrupted(_) => {}
+            | LinkEvent::Interrupted(_)
+            | LinkEvent::StaleInterrupted(_) => {}
         }
     })
 }
@@ -211,7 +217,8 @@ async fn wait_ready(rx: &mut mpsc::UnboundedReceiver<LinkEvent>) -> Result<Strin
                 LinkEvent::Speaking(_)
                 | LinkEvent::UserSpeaking(_)
                 | LinkEvent::Heard(_)
-                | LinkEvent::Interrupted(_),
+                | LinkEvent::Interrupted(_)
+                | LinkEvent::StaleInterrupted(_),
             )) => {}
         }
     }
