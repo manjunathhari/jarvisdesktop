@@ -82,6 +82,9 @@ pub enum FromHelper {
     },
     Speaking {
         on: bool,
+        /// The reply (`say` turn) this is about. Absent from a helper that does not say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<u64>,
     },
     /// The user started or stopped talking.
     UserSpeaking {
@@ -114,7 +117,17 @@ impl std::fmt::Debug for FromHelper {
                 .field("helper_version", helper_version)
                 .field("listens", listens)
                 .finish(),
-            Self::Speaking { on } => f.debug_struct("Speaking").field("on", on).finish(),
+            Self::Speaking { on, turn: None } => {
+                f.debug_struct("Speaking").field("on", on).finish()
+            }
+            Self::Speaking {
+                on,
+                turn: Some(turn),
+            } => f
+                .debug_struct("Speaking")
+                .field("on", on)
+                .field("turn", turn)
+                .finish(),
             Self::UserSpeaking { on } => f.debug_struct("UserSpeaking").field("on", on).finish(),
             Self::Heard { text } => f
                 .debug_struct("Heard")
@@ -228,6 +241,35 @@ mod tests {
     }
 
     #[test]
+    fn speaking_may_carry_the_turn() {
+        let p = |v: Value| FromHelper::parse_line(&v.to_string());
+        assert_eq!(
+            p(json!({"type":"speaking","on":true,"turn":7})),
+            Some(FromHelper::Speaking {
+                on: true,
+                turn: Some(7)
+            })
+        );
+        assert_eq!(
+            p(json!({"type":"speaking","on":false})),
+            Some(FromHelper::Speaking {
+                on: false,
+                turn: None
+            })
+        );
+        assert_eq!(
+            format!(
+                "{:?}",
+                FromHelper::Speaking {
+                    on: true,
+                    turn: Some(7)
+                }
+            ),
+            "Speaking { on: true, turn: 7 }"
+        );
+    }
+
+    #[test]
     fn the_debug_form_of_heard_hides_the_text() {
         let text = "open the pod bay doors";
         let shown = format!("{:?}", FromHelper::Heard { text: text.into() });
@@ -248,7 +290,13 @@ mod tests {
             r#"Ready { helper_version: "2", listens: true }"#
         );
         assert_eq!(
-            format!("{:?}", FromHelper::Speaking { on: true }),
+            format!(
+                "{:?}",
+                FromHelper::Speaking {
+                    on: true,
+                    turn: None
+                }
+            ),
             "Speaking { on: true }"
         );
         assert_eq!(

@@ -151,7 +151,12 @@ fn on_event(
                 tracing::warn!(code = %code, "the voice helper reported an error");
                 tracing::debug!(detail = %message, "the voice helper's error");
             }
-            LinkEvent::Speaking(_) | LinkEvent::Ready { .. } => {}
+            // The app does not listen through the helper yet (the next task wires these up).
+            LinkEvent::Speaking(_)
+            | LinkEvent::Ready { .. }
+            | LinkEvent::UserSpeaking(_)
+            | LinkEvent::Heard(_)
+            | LinkEvent::Interrupted(_) => {}
         }
     })
 }
@@ -179,14 +184,19 @@ async fn wait_ready(rx: &mut mpsc::UnboundedReceiver<LinkEvent>) -> Result<Strin
     loop {
         match tokio::time::timeout_at(deadline, rx.recv()).await {
             Err(_) => return Err("the voice helper did not become ready in 60 s".into()),
-            Ok(Some(LinkEvent::Ready { helper_version })) => return Ok(helper_version),
+            Ok(Some(LinkEvent::Ready { helper_version, .. })) => return Ok(helper_version),
             Ok(Some(LinkEvent::Error { code, .. })) => {
                 return Err(format!("the voice helper failed to start ({code})"))
             }
             Ok(Some(LinkEvent::Closed)) | Ok(None) => {
                 return Err("the voice helper exited before it was ready".into())
             }
-            Ok(Some(LinkEvent::Speaking(_))) => {}
+            Ok(Some(
+                LinkEvent::Speaking(_)
+                | LinkEvent::UserSpeaking(_)
+                | LinkEvent::Heard(_)
+                | LinkEvent::Interrupted(_),
+            )) => {}
         }
     }
 }

@@ -3,6 +3,12 @@
 //! Flags: `--never-ready` (reads but never answers), `--die-while-speaking` (on the first `say`
 //! writes `speaking` on, then exits 1 without writing off), `--never-read` (never reads stdin or
 //! answers; sleeps until killed, or two minutes so a failed test cannot leave it behind).
+//!
+//! Protocol 2 listening, still without any audio: `--listens` (`ready` says `"listens":true`;
+//! without it the helper ignores `listen`), `--hear "<text>"` (needs `--listens`; after each
+//! `listen` on, writes `user_speaking` on, `heard` with the text, `user_speaking` off) and
+//! `--interrupt-on-say` (answers each `say` with `speaking` on, `interrupted`, `speaking` off,
+//! each carrying that `say`'s turn).
 
 use std::io::{BufRead, Write};
 
@@ -30,6 +36,21 @@ fn num_field(line: &str, key: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+/// `text` as the inside of a JSON string.
+fn json_escape(text: &str) -> String {
+    let mut o = String::new();
+    for c in text.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o
+}
+
 fn out(line: &str) {
     let mut o = std::io::stdout().lock();
     let _ = writeln!(o, "{line}");
@@ -40,6 +61,13 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let never_ready = args.iter().any(|a| a == "--never-ready");
     let die = args.iter().any(|a| a == "--die-while-speaking");
+    let listens = args.iter().any(|a| a == "--listens");
+    let interrupt = args.iter().any(|a| a == "--interrupt-on-say");
+    let hear = args
+        .iter()
+        .position(|a| a == "--hear")
+        .and_then(|i| args.get(i + 1))
+        .map(|t| json_escape(t));
     eprintln!("fake-helper started");
     if args.iter().any(|a| a == "--never-read") {
         std::thread::sleep(std::time::Duration::from_secs(120));
@@ -51,8 +79,9 @@ fn main() {
         if line.starts_with(r#"{"type":"hello""#) && line.contains(r#""protocol":2"#) {
             if !never_ready {
                 let voice = str_field(&line, "voice").unwrap_or("");
+                let listens_field = if listens { r#","listens":true"# } else { "" };
                 out(&format!(
-                    r#"{{"type":"ready","protocol":2,"helper_version":"fake","voice":"{voice}"}}"#
+                    r#"{{"type":"ready","protocol":2,"helper_version":"fake","voice":"{voice}"{listens_field}}}"#
                 ));
             }
         } else if line.starts_with(r#"{"type":"say""#) {
@@ -61,9 +90,18 @@ fn main() {
             if die {
                 std::process::exit(1);
             }
+            if interrupt {
+                out(&format!(r#"{{"type":"interrupted","turn":{turn}}}"#));
+            }
             out(&format!(
                 r#"{{"type":"speaking","on":false,"turn":{turn}}}"#
             ));
+        } else if line.starts_with(r#"{"type":"listen","on":true"#) {
+            if let (true, Some(text)) = (listens, &hear) {
+                out(r#"{"type":"user_speaking","on":true}"#);
+                out(&format!(r#"{{"type":"heard","text":"{text}"}}"#));
+                out(r#"{"type":"user_speaking","on":false}"#);
+            }
         } else if line.starts_with(r#"{"type":"shutdown""#) {
             break;
         }

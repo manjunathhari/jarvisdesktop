@@ -37,6 +37,12 @@
 
 use std::path::Path;
 
+use crate::install::HelperFiles;
+use crate::protocol::{HelperSettings, ListenSettings, TalkOverSettings};
+
+/// The Kokoro voice the helper speaks with.
+pub const HELPER_VOICE: &str = "bm_george";
+
 pub const FILE: &str = "voice.toml";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -330,6 +336,50 @@ impl VoiceConfig {
             }
         }
         (cfg, warnings)
+    }
+
+    /// The protocol-2 settings for the helper's `hello`, built from this file and the
+    /// installed files. The one place they are built.
+    ///
+    /// - voice and Kokoro paths: `HELPER_VOICE`, `files.model`, `files.voices`; `output_device`
+    ///   and `listen.input_device` are the system defaults (`None`).
+    /// - `tts_speed` and `first_chunk_max_words` come straight from the file.
+    /// - `listen`: always on (`enabled: true`), `whisper_path` is `files.whisper`, `smart_turn`
+    ///   and the `vad_*`, `end_of_turn_silence_ms` and `max_turn_s` keys come from the file.
+    /// - `talk_over`: the `duck_*`, `barge_in_after_ms`, `stop_fade_ms` and `resume_*` keys come
+    ///   from the file; it is enabled when `mic_open_while_speaking` is.
+    ///
+    /// `echo_cancellation` is read and has no effect until slice 3.
+    pub fn helper_settings(&self, files: &HelperFiles) -> HelperSettings {
+        HelperSettings {
+            voice: HELPER_VOICE.into(),
+            tts_speed: self.tts_speed,
+            model_path: files.model.to_string_lossy().into_owned(),
+            voices_path: files.voices.to_string_lossy().into_owned(),
+            output_device: None,
+            first_chunk_max_words: self.first_chunk_max_words,
+            listen: Some(ListenSettings {
+                enabled: true,
+                whisper_path: files.whisper.to_string_lossy().into_owned(),
+                input_device: None,
+                vad_threshold: self.vad_threshold,
+                vad_min_speech_ms: self.vad_min_speech_ms,
+                vad_pre_roll_ms: self.vad_pre_roll_ms,
+                smart_turn: self.smart_turn,
+                end_of_turn_silence_ms: self.end_of_turn_silence_ms,
+                max_turn_s: self.max_turn_s,
+            }),
+            talk_over: TalkOverSettings {
+                enabled: self.mic_open_while_speaking,
+                duck_on_speech: self.duck_on_speech,
+                duck_volume: self.duck_volume,
+                duck_fade_ms: self.duck_fade_ms,
+                barge_in_after_ms: self.barge_in_after_ms,
+                stop_fade_ms: self.stop_fade_ms,
+                resume_if_false_alarm: self.resume_if_false_alarm,
+                resume_fade_ms: self.resume_fade_ms,
+            },
+        }
     }
 }
 
@@ -727,5 +777,111 @@ ignore_noise_min_words   = 2"##,
         let (cfg, warnings) = load_text("");
         assert_eq!(cfg, VoiceConfig::default());
         assert!(warnings.is_empty());
+    }
+    fn files() -> HelperFiles {
+        HelperFiles {
+            exe: "/m/helper.exe".into(),
+            model: "/m/kokoro-v1.0.onnx".into(),
+            voices: "/m/voices-v1.0.bin".into(),
+            whisper: "/m/whisper".into(),
+        }
+    }
+
+    #[test]
+    fn talk_over_follows_mic_open_while_speaking() {
+        let on = VoiceConfig::default().helper_settings(&files());
+        assert!(on.talk_over.enabled);
+        let (cfg, warnings) = load_text("mic_open_while_speaking = false\n");
+        assert!(warnings.is_empty());
+        assert!(!cfg.helper_settings(&files()).talk_over.enabled);
+        // and nothing else about listening depends on it
+        assert!(cfg.helper_settings(&files()).listen.unwrap().enabled);
+    }
+
+    #[test]
+    fn helper_settings_takes_every_value_from_the_file_and_the_files() {
+        let (cfg, warnings) = load_text(
+            r#"
+vad_threshold = 0.6
+vad_min_speech_ms = 300
+vad_pre_roll_ms = 400
+smart_turn = false
+end_of_turn_silence_ms = 800
+max_turn_s = 40
+duck_on_speech = false
+duck_volume = 0.5
+duck_fade_ms = 100
+barge_in_after_ms = 400
+stop_fade_ms = 70
+resume_if_false_alarm = false
+resume_fade_ms = 300
+tts_speed = 1.25
+first_chunk_max_words = 10
+mic_open_while_speaking = false
+echo_cancellation = false
+"#,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let s = cfg.helper_settings(&files());
+        assert_eq!(s.voice, HELPER_VOICE);
+        assert_eq!(s.tts_speed, 1.25);
+        assert_eq!(s.model_path, "/m/kokoro-v1.0.onnx");
+        assert_eq!(s.voices_path, "/m/voices-v1.0.bin");
+        assert_eq!(s.output_device, None);
+        assert_eq!(s.first_chunk_max_words, 10);
+        let l = s.listen.expect("listening is always asked for");
+        assert_eq!(
+            l,
+            ListenSettings {
+                enabled: true,
+                whisper_path: "/m/whisper".into(),
+                input_device: None,
+                vad_threshold: 0.6,
+                vad_min_speech_ms: 300,
+                vad_pre_roll_ms: 400,
+                smart_turn: false,
+                end_of_turn_silence_ms: 800,
+                max_turn_s: 40,
+            }
+        );
+        assert_eq!(
+            s.talk_over,
+            TalkOverSettings {
+                enabled: false,
+                duck_on_speech: false,
+                duck_volume: 0.5,
+                duck_fade_ms: 100,
+                barge_in_after_ms: 400,
+                stop_fade_ms: 70,
+                resume_if_false_alarm: false,
+                resume_fade_ms: 300,
+            }
+        );
+    }
+
+    /// The default block must produce exactly the `hello` the fixture shows, which the helper's
+    /// own tests also read: if a default or a mapping changes, one of the two sides fails.
+    #[test]
+    fn the_default_settings_are_the_fixture_hello() {
+        const FIXTURE: &str = include_str!("../../../helper/tests/fixtures/protocol_v2.jsonl");
+        let first = FIXTURE
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .find(|e| e["dir"] == "to_helper" && e["msg"]["type"] == "hello")
+            .expect("the fixture has a hello");
+        let mut want = first["msg"].clone();
+        let wire = serde_json::to_value(crate::protocol::ToHelper::Hello {
+            protocol: crate::protocol::PROTOCOL_VERSION,
+            settings: VoiceConfig::default().helper_settings(&files()),
+        })
+        .unwrap();
+        // f32 values (0.3, 0.5) are not exactly their f64 spelling; compare them loosely
+        for (block, key) in [("talk_over", "duck_volume"), ("listen", "vad_threshold")] {
+            let got = wire["settings"][block][key].as_f64().unwrap();
+            let exp = want["settings"][block][key].as_f64().unwrap();
+            assert!((got - exp).abs() < 1e-6, "{block}.{key}: {got} vs {exp}");
+            want["settings"][block][key] = wire["settings"][block][key].clone();
+        }
+        assert_eq!(wire, want);
     }
 }

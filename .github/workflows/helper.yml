@@ -115,7 +115,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/whisper
-          key: faster-whisper-base.en-v1
+          key: faster-whisper-base.en-v2
       - name: Download Whisper model files
         shell: bash
         env:
@@ -128,6 +128,18 @@ jobs:
             fi
           done
           ls -l "$RUNNER_TEMP/whisper"
+      - name: Check the Whisper files against their pins
+        # An independent check that the pins in crates/jarvis-helper/src/install.rs match what
+        # Hugging Face serves. Bare file names: $RUNNER_TEMP has backslashes on Windows.
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/whisper"
+          sha256sum -c <<'EOF'
+          f3bc3821e9fc76a27bae538e11ae5b677dcdd352b4600429ce7951d398569aeb  config.json
+          2a166925539a16005f14ff328359f9b9adb9dc4fb631bb3b227526862e93e2ef  model.bin
+          929c5252409436dce1b38a75d1abbcb5e132d170d8e324e4e04ed915fa2d22df  tokenizer.json
+          ff77588746d3a2595d32ab5b69ffd7b95ce2441ac57533cb66fc3eb575a115cf  vocabulary.txt
+          EOF
       - name: Record the Whisper files' SHA-256
         # No pins yet (Task 8 pins them from these values). Bare names: see the Kokoro check.
         shell: bash
