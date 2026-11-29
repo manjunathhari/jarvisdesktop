@@ -11,12 +11,8 @@ pub const HELPER_TAG: &str = "voice-helper-v2";
 pub const HELPER_URL: &str = "https://github.com/manjunathhari/jarvisdesktop/releases/download/voice-helper-v2/jarvis-voice-helper-win-x64.tar.bz2";
 /// SHA-256 of the `voice-helper-v2` archive (`jarvis-voice-helper-win-x64.tar.bz2`). A download
 /// that differs is deleted and never unpacked. A new helper version needs a new tag AND a new
-/// value here.
-///
-/// PLACEHOLDER until Task 10 publishes the v2 archive and pins its real hash here: all zeros is
-/// a valid-looking value that no file has, so the real `ensure` refuses every download and no
-/// unpinned helper can be installed. Task 10 also flips `PINNED` in this file's tests.
-pub const HELPER_SHA256: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+/// value here. The installer build refuses an all-zero value (`release.yml`).
+pub const HELPER_SHA256: &str = "cf7bcdc6b6418ae72c4c455566d2dabc7d3c341f1efdaee95061686f86548550";
 /// The helper installs into `models_dir/<HELPER_TAG>`, so a later helper version (a new tag)
 /// is fetched instead of being hidden by an older complete folder.
 pub const HELPER_DIR: &str = HELPER_TAG;
@@ -328,27 +324,19 @@ mod tests {
         assert!(!tmp.path().join(HELPER_DIR).exists());
     }
 
-    /// Task 10 publishes the v2 archive: set `PINNED` to true and `PUBLISHED` to its SHA-256
-    /// (the same value as `HELPER_SHA256`), and this test then demands the real value.
-    const PINNED: bool = false;
-    const PUBLISHED: &str = "";
+    /// The SHA-256 of the published `voice-helper-v2` archive: GitHub's digest for the release
+    /// asset, the value the build that made it printed, and the hash of the downloaded file all
+    /// agree on it. Written out a second time here so a slip in `HELPER_SHA256` fails a test.
+    const PUBLISHED: &str = "cf7bcdc6b6418ae72c4c455566d2dabc7d3c341f1efdaee95061686f86548550";
 
     #[test]
-    fn the_helper_hash_is_a_placeholder_until_task_10_pins_it() {
+    fn the_helper_hash_is_pinned() {
         assert_eq!(HELPER_SHA256.len(), 64);
         assert!(HELPER_SHA256
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
-        if PINNED {
-            assert_eq!(HELPER_SHA256, PUBLISHED);
-            assert_ne!(HELPER_SHA256, "0".repeat(64), "pinned means a real hash");
-        } else {
-            assert_eq!(
-                HELPER_SHA256,
-                "0".repeat(64),
-                "not pinned yet: all zeros, which no file has"
-            );
-        }
+        assert_ne!(HELPER_SHA256, "0".repeat(64), "pinned means a real hash");
+        assert_eq!(HELPER_SHA256, PUBLISHED);
     }
 
     #[test]
