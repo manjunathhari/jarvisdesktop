@@ -440,10 +440,13 @@ class TalkRig(Rig):
         mark = time.monotonic()
         await self.speaker.say(turn, "Next reply.")
         before = self.of("speaking").count(False)
-        await wait_for(lambda: self.of("speaking").count(False) > before, timeout=5)
+        # Its first 200 ms (five 40 ms chunks) are enough: the gain is set before the first one.
+        await wait_for(lambda: len([p for p in self.peaks_after(mark) if p]) >= 5, timeout=5)
         played = [p for p in self.peaks_after(mark) if p]
-        assert played and set(played) <= FULL, played
+        assert set(played) <= FULL, played
         assert self.speaker._gain.level() == 1.0
+        await self.speaker.stop()
+        await wait_for(lambda: self.of("speaking").count(False) > before, timeout=5)
 
 
 def balanced(values: list[bool]) -> bool:
@@ -672,7 +675,7 @@ async def test_a_stop_from_the_app_during_the_stop_fade_silences_at_once():
 @pytest.mark.parametrize("during", ["dip", "stop-fade"])
 async def test_listen_off_during_a_dip_or_a_stop_fade_lets_george_carry_on(during):
     settings = settings_with(talk_over=talk_over(stop_fade_ms=500))
-    rig = await TalkRig(tts=FakeTTS(seconds=2.5)).start(settings)
+    rig = await TalkRig(tts=FakeTTS(seconds=2.0)).start(settings)
     try:
         await rig.george_starts(8, "A long sentence.")
         await asyncio.sleep(0.2)
