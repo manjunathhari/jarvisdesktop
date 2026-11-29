@@ -188,6 +188,7 @@ class ConfirmedSpeechStart(BaseUserTurnStartStrategy):
         user_speaking: Callable[[bool], None],
         turn_open: Callable[[], bool] = lambda: False,
         discard_segment: Callable[[int], None] | None = None,
+        release_segment: Callable[[int], None] | None = None,
         closing: Callable[[], bool] = lambda: False,
         clock: Clock = time.monotonic,
     ):
@@ -198,7 +199,8 @@ class ConfirmedSpeechStart(BaseUserTurnStartStrategy):
         self._barge_in = barge_in
         self._user_speaking = user_speaking
         self._turn_open = turn_open
-        self._discard_segment = discard_segment
+        self._discard_segment = discard_segment or (lambda _n: None)
+        self._release_segment = release_segment or (lambda _n: None)
         self._closing = closing
         self._clock = clock
         self._state = _State.IDLE
@@ -222,7 +224,9 @@ class ConfirmedSpeechStart(BaseUserTurnStartStrategy):
         if isinstance(frame, VADUserStartedSpeakingFrame):
             self._starts += 1
         if self._closing():
-            self._state = _State.IDLE
+            if isinstance(frame, VADUserStartedSpeakingFrame):
+                self._release_segment(self._starts)
+            self._settle(keep=True)
             return
         if isinstance(frame, VADUserStartedSpeakingFrame):
             await self._speech_started()
@@ -248,13 +252,23 @@ class ConfirmedSpeechStart(BaseUserTurnStartStrategy):
         """`listen off`: drop the decision and let George recover. The caller sends
         `user_speaking off`; the half-heard segment is stale by the gate's epoch."""
         if self._state is not _State.IDLE:
-            self._state = _State.IDLE
+            self._settle(keep=True)
             self._voice.resume(self._settings.resume_fade_ms)
             logger.info("talk-over: listening switched off while deciding; George recovers")
 
     async def cleanup(self):
         await super().cleanup()
+        self._settle(keep=True)
+
+    def _settle(self, *, keep: bool) -> None:
+        """End the decision, giving the recogniser its verdict on the segment (exactly once)."""
+        if self._state is _State.IDLE:
+            return
         self._state = _State.IDLE
+        if keep:
+            self._release_segment(self._segment)
+        else:
+            self._discard_segment(self._segment)
 
     def _detector_hears_speech(self) -> bool:
         # The analyzer's own state, updated by the frame being processed (the VAD controller
@@ -263,9 +277,11 @@ class ConfirmedSpeechStart(BaseUserTurnStartStrategy):
 
     async def _speech_started(self) -> None:
         if self._state is not _State.IDLE:
+            self._release_segment(self._starts)  # (cannot happen: a start follows a stop)
             return
         if not self._voice.speaking():
             self.stats["quiet_starts"] += 1
+            self._release_segment(self._starts)  # nothing to decide about this segment
             await self.report_user_turn_started()  # rule 4: as in Task 4
             return
         self._state = _State.DIPPED
@@ -292,7 +308,7 @@ class ConfirmedSpeechStart(BaseUserTurnStartStrategy):
         logger.info(f"talk-over: speech still going after {heard} ms of sound; fading George out")
 
     async def _commit(self) -> None:
-        self._state = _State.IDLE
+        self._settle(keep=True)
         if self._voice.speaking():
             self.stats["interruptions"] += 1
             self._voice.stopping()
@@ -304,15 +320,15 @@ class ConfirmedSpeechStart(BaseUserTurnStartStrategy):
         await self.report_user_turn_started()
 
     def _false_alarm(self) -> None:
-        self._state = _State.IDLE
         self.stats["false_alarms"] += 1
+        open_turn = self._turn_open()
+        # Never transcribed, unless it belongs to an open turn: it is no request.
+        self._settle(keep=open_turn)
         if self._settings.resume_if_false_alarm:
             self._voice.resume(self._settings.resume_fade_ms)
         else:
             self._voice.stay()
-        if not self._turn_open():
+        if not open_turn:
             self._user_speaking(False)
-            if self._discard_segment is not None:
-                self._discard_segment(self._segment)  # never transcribed: it is no request
         took = int((self._clock() - self._since) * 1000)
         logger.info(f"talk-over: speech ended after {took} ms; false alarm, nothing stopped")

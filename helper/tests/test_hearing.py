@@ -23,9 +23,11 @@ from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
     InputAudioRawFrame,
+    InterruptionFrame,
     LLMContextFrame,
     LLMContextUserTurnFrame,
     TranscriptionFrame,
+    VADUserStoppedSpeakingFrame,
 )
 from pipecat.services.stt_service import SegmentedSTTService
 from test_pipeline import LEVELS, CollectingSink, FakeTTS
@@ -843,6 +845,98 @@ async def test_a_decision_in_the_tail_after_a_piece_cuts_the_rest_of_that_turn()
         assert balanced(rig.of("user_speaking")) and len(rig.of("user_speaking")) == 2
         await rig.next_reply_is_at_full_volume(7)  # also: the gain is back at 1.0
         assert rig.of("interrupted") == [6]
+    finally:
+        await rig.speaker.close()
+
+
+def hold_the_aggregator_at_the_stop(rig, until):
+    """Hold the aggregator's task as it reaches the detector's stop (its own queued copy), as a
+    slow scheduler might, until `until()` is true: the recogniser's tasks run on meanwhile with
+    the upstream copy of the same stop. Forces the order; no timing decides it."""
+    strategy = rig.speaker._hearing.talk_over
+    original = strategy.process_frame
+
+    async def process_frame(frame):
+        if isinstance(frame, VADUserStoppedSpeakingFrame):
+            await wait_for(until, timeout=5)
+        await original(frame)
+
+    strategy.process_frame = process_frame
+
+
+async def test_a_cough_is_never_transcribed_even_if_the_aggregator_lags_behind_the_recogniser():
+    rig = await TalkRig(tts=FakeTTS(seconds=1.0)).start(settings_with(talk_over=talk_over()))
+    held = []
+
+    def released():  # the aggregator is let go once the recogniser has had 0.3 s to act
+        held.append(time.monotonic())
+        return time.monotonic() - held[0] > 0.3
+
+    hold_the_aggregator_at_the_stop(rig, released)
+    try:
+        await rig.george_starts(3, "First sentence.", "Second sentence.")
+        await asyncio.sleep(0.2)
+        await rig.play(tone(400, 12000) + quiet(600))
+        await wait_for(lambda: rig.of("user_speaking") == [True, False], timeout=5)
+        assert rig.recogniser.segments == [] and rig.recogniser.skipped_segments == 1
+        await wait_for(lambda: rig.of("speaking") == [True, False] * 2, timeout=5)
+        await rig.play(tone(500, 4000) + quiet(300))  # real words, George silent by now
+        await wait_for(lambda: rig.heard(), timeout=5)
+        await asyncio.sleep(0.2)
+        assert rig.heard() == ["lights on in the"]  # the cough's words went nowhere
+        assert rig.recogniser.segments == [4000]
+    finally:
+        await rig.speaker.close()
+
+
+async def test_a_cough_transcribed_past_the_bounded_wait_still_goes_nowhere(monkeypatch):
+    # The recogniser waits at most VERDICT_WAIT_SECS for the rule's verdict; past that it
+    # transcribes, and the text is dropped after: it reaches no turn, now or later.
+    monkeypatch.setattr(hearing, "VERDICT_WAIT_SECS", 0.05)
+    rig = await TalkRig(tts=FakeTTS(seconds=1.0)).start(settings_with(talk_over=talk_over()))
+    hold_the_aggregator_at_the_stop(rig, lambda: rig.recogniser.segments)
+    try:
+        await rig.george_starts(3, "First sentence.", "Second sentence.")
+        await asyncio.sleep(0.2)
+        await rig.play(tone(400, 12000) + quiet(600))
+        await wait_for(lambda: rig.of("user_speaking") == [True, False], timeout=5)
+        assert rig.recogniser.segments == [12000]  # the recogniser won the race
+        await wait_for(lambda: rig.of("speaking") == [True, False] * 2, timeout=5)
+        await rig.play(tone(500, 4000) + quiet(300))  # real words, George silent by now
+        await wait_for(lambda: rig.heard(), timeout=5)
+        await asyncio.sleep(0.2)
+        assert rig.heard() == ["lights on in the"]  # "fresh words" (the cough) went nowhere
+        assert balanced(rig.of("user_speaking")) and rig.of("interrupted") == []
+    finally:
+        await rig.speaker.close()
+
+
+async def test_after_the_apps_stop_the_rule_never_counts_george_as_speaking_whatever_the_order():
+    """The app's `stop` during the stop-fade: the turn starts with no `interrupted` even if the
+    output takes the interruption only after the fade has ended (the order is forced)."""
+    settings = settings_with(talk_over=talk_over(stop_fade_ms=100))
+    rig = await TalkRig(tts=FakeTTS(seconds=3.0)).start(settings)
+    sink_process = rig.sink.process_frame
+    keeper = rig.speaker._hearing.keeper
+
+    async def late_interruption(frame, direction):
+        if isinstance(frame, InterruptionFrame):  # held until the turn has started
+            await wait_for(lambda: keeper.turn_open, timeout=5)
+        await sink_process(frame, direction)
+
+    rig.sink.process_frame = late_interruption
+    try:
+        await rig.george_starts(6, "A long sentence.")
+        await asyncio.sleep(0.2)
+        rig.mic.play(tone(1500, 12000) + quiet(300))
+        await wait_for(lambda: 0.0 in rig.levels(), timeout=5)
+        await rig.speaker.stop()
+        await wait_for(lambda: rig.heard(), timeout=5)
+        await wait_for(lambda: rig.of("speaking") == [True, False], timeout=5)
+        await asyncio.sleep(0.2)
+        assert rig.of("interrupted") == []  # the app stopped him; the rule interrupted nothing
+        assert rig.heard() == ["fresh words"] and balanced(rig.of("user_speaking"))
+        await rig.next_reply_is_at_full_volume(7)
     finally:
         await rig.speaker.close()
 

@@ -68,6 +68,9 @@ USER_TURN_STOP_TIMEOUT_SECS = 5.0  # a turn with no transcript (noise) ends afte
 ABANDON_HUSH_MAX_SECS = 1.0  # longest the mic is fed silence so an abandoned turn can end
 CUT_HUSH_MAX_SECS = 5.0  # longest the mic is fed silence so a turn over max_turn_s can end
 WHISPER_FILES = ("config.json", "model.bin", "tokenizer.json", "vocabulary.txt")
+# With talk-over on, the longest a segment waits for the rule's verdict before it is transcribed.
+# The verdict is normally in already, or follows within the aggregator's next few frames.
+VERDICT_WAIT_SECS = 2.0
 
 OnHeard = Callable[[str], None]
 OnUserSpeaking = Callable[[bool], None]
@@ -301,6 +304,13 @@ def gated(base: type) -> type:
     finishes after a switch is dropped: nothing half-heard is sent later or carried over.
     Segments are numbered by the detector's starts, so talk-over can discard the segment of a
     false alarm (`discard_segment`): a cough's transcript can never reach a later turn.
+
+    With talk-over on (`await_verdicts`), a segment is not transcribed until the rule has given
+    its verdict on it (`release_segment` or `discard_segment`), or VERDICT_WAIT_SECS have passed.
+    The detector's start and stop frames reach this service (pushed upstream) and the rule (the
+    aggregator's own queued copy) in two different tasks, so without the wait a cough could be
+    transcribed before the rule had called it a false alarm. The rule gives a verdict on every
+    segment: at its start when George is silent, else by the time its stop is handled.
     """
 
     class Gated(base):
@@ -311,11 +321,37 @@ def gated(base: type) -> type:
             self._starts = 0  # detector starts seen: the number of the current segment
             self._queued: deque[tuple[int, int]] = deque()  # (epoch, number) of each segment
             self._discarded: set[int] = set()
+            self._await_verdicts = False
+            self._verdicts: dict[int, asyncio.Event] = {}
             self.skipped_segments = 0
+            self.late_verdicts = 0  # segments transcribed after VERDICT_WAIT_SECS without one
+
+        def await_verdicts(self) -> None:
+            """Wait for talk-over's verdict on each segment before transcribing it."""
+            self._await_verdicts = True
+
+        def _verdict(self, number: int) -> asyncio.Event:
+            return self._verdicts.setdefault(number, asyncio.Event())
+
+        def release_segment(self, number: int) -> None:
+            """Talk-over's verdict: segment `number` may be transcribed."""
+            self._verdict(number).set()
 
         def discard_segment(self, number: int) -> None:
             """Never transcribe segment `number` (the n-th detector start), or send its text."""
             self._discarded.add(number)
+            self.release_segment(number)
+
+        async def _wait_for_verdict(self, number: int) -> None:
+            verdict = self._verdict(number)
+            if not verdict.is_set():
+                try:
+                    await asyncio.wait_for(verdict.wait(), VERDICT_WAIT_SECS)
+                except TimeoutError:
+                    self.late_verdicts += 1
+                    logger.info(f"speech segment {number} transcribed with no talk-over verdict")
+            for old in [n for n in self._verdicts if n <= number]:
+                del self._verdicts[old]  # this one, and any of a segment that never came
 
         async def process_frame(self, frame: Frame, direction: FrameDirection):
             if isinstance(frame, VADUserStartedSpeakingFrame):
@@ -331,6 +367,8 @@ def gated(base: type) -> type:
 
         async def run_stt(self, audio: bytes):
             epoch, number = self._queued.popleft() if self._queued else (-1, -1)
+            if self._await_verdicts and number > 0:
+                await self._wait_for_verdict(number)
             if not self._current(epoch, number):
                 self.skipped_segments += 1
                 self._discarded.discard(number)
@@ -594,8 +632,11 @@ def build_input(
             user_speaking=speaking.set,
             turn_open=lambda: keeper.turn_open,
             discard_segment=getattr(stt, "discard_segment", None),
+            release_segment=getattr(stt, "release_segment", None),
             closing=lambda: bool(parts_box) and parts_box[0].closing,
         )
+        if hasattr(stt, "await_verdicts"):
+            stt.await_verdicts()
     else:
         # Pipecat's own interruption never stops George: the Bridge drops it as well.
         start = VADUserTurnStartStrategy(enable_interruptions=False)

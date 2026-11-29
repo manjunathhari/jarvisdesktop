@@ -489,6 +489,8 @@ class PipecatSpeaker:
         self._turn_started = None  # the next say is the first of its turn again
         if self._worker is not None:
             self._watch.forget()
+            # For talk-over George stops speaking now, not when the output gets to the frame.
+            self._voice.interrupted()
             await self._queue(InterruptionFrame())
 
     async def _talked_over(self) -> None:
