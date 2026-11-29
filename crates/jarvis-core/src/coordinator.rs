@@ -287,6 +287,7 @@ pub struct Coordinator {
     /// last `OWN_VOICE_MEMORY_WORDS` words. Never logged: `Coordinator` has no `Debug`.
     last_spoken: String,
     /// Set by `Event::Interrupted`: the next utterance is checked against `last_spoken`.
+    /// Cleared by that utterance, a wake, a tap, a typed line or a timeout to `Idle`.
     own_voice_armed: bool,
     talk_over: bool,
 }
@@ -453,6 +454,9 @@ impl Coordinator {
                         (Timer::Listen, Mode::Listening) | (Timer::FollowUp, Mode::FollowUp)
                     );
                 if live {
+                    // Nothing was said after an interruption: no later words are checked
+                    // against what George said before it (a wake also disarms).
+                    self.own_voice_armed = false;
                     self.set_mode(Mode::Idle, &mut fx);
                 }
             }
@@ -1636,6 +1640,39 @@ mod tests {
         c.step(Event::BrainDone { turn: 1 });
         c.step(Event::Interrupted);
         c.step(Event::Typed("  ".into()));
+        let fx = c.step(Event::Utterance(
+            "climbed the long stairs every evening".into(),
+        ));
+        assert_eq!(dropped(&fx), 0);
+        assert!(think_of(&fx).is_some());
+    }
+
+    #[test]
+    fn a_timeout_to_idle_disarms_the_check() {
+        // Interrupted while listening, then nothing said until the listen timer ends it.
+        let mut c = mid_reply();
+        let id = timer_of(&c.step(Event::Interrupted), Timer::Listen).expect("listen timer");
+        c.step(Event::Timeout {
+            timer: Timer::Listen,
+            id,
+        });
+        assert_eq!(c.mode(), Mode::Idle);
+        // No stale arm: George's old words, heard later, are not checked (and not dropped).
+        let fx = c.step(Event::Utterance(
+            "climbed the long stairs every evening".into(),
+        ));
+        assert_eq!(dropped(&fx), 0);
+        assert!(think_of(&fx).is_some());
+
+        // The same from the follow-up window.
+        let mut c = mid_reply();
+        c.step(Event::BrainDone { turn: 1 });
+        let id = timer_of(&c.step(Event::Interrupted), Timer::FollowUp).expect("follow-up timer");
+        c.step(Event::Timeout {
+            timer: Timer::FollowUp,
+            id,
+        });
+        assert_eq!(c.mode(), Mode::Idle);
         let fx = c.step(Event::Utterance(
             "climbed the long stairs every evening".into(),
         ));
