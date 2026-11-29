@@ -152,6 +152,14 @@ impl Ui for TauriUi {
                 });
                 Ok(())
             }
+            UiEvent::OwnVoiceDropped => {
+                // A count only: the dropped words are never logged.
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static DROPPED: AtomicU64 = AtomicU64::new(0);
+                let count = DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
+                tracing::info!(count, "own_voice_dropped");
+                Ok(())
+            }
         };
         if let Err(e) = r {
             tracing::warn!(error = %e, "emit failed");

@@ -15,6 +15,8 @@ pub const FOLLOW_UP_WINDOW: Duration = Duration::from_secs(30);
 const MAX_HISTORY: usize = 6;
 /// How many channels to try in a row when live video refuses to play.
 pub const MAX_VIDEO_SKIPS: u8 = 4;
+/// How many of George's latest spoken words are kept to recognise his own voice.
+pub const OWN_VOICE_MEMORY_WORDS: usize = 600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -47,21 +49,40 @@ pub enum Event {
     /// What the user typed. An utterance, except that it also wakes Jarvis after "stop
     /// listening": someone who types a request wants it taken.
     Typed(String),
-    BrainSpeech(String),
-    BrainAction(Action),
-    BrainDone,
-    BrainFailed,
+    /// A piece of the brain's reply. Every brain event carries the turn of the `Think` it
+    /// answers; one whose turn is not the current one is ignored.
+    BrainSpeech {
+        turn: u64,
+        text: String,
+    },
+    BrainAction {
+        turn: u64,
+        action: Action,
+    },
+    BrainDone {
+        turn: u64,
+    },
+    BrainFailed {
+        turn: u64,
+    },
+    /// An action finished. `turn` is the one its `Dispatch` carried.
     ActionDone {
         output: ModuleOutput,
         depth: u8,
+        turn: u64,
     },
-    ActionFailed(String),
+    ActionFailed {
+        turn: u64,
+        message: String,
+    },
     Timeout {
         timer: Timer,
         id: u64,
     },
     /// The live video player reported that the channel won't play here.
     VideoFailed,
+    /// George was stopped because someone spoke over him (the voice helper's `interrupted`).
+    Interrupted,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -69,6 +90,8 @@ pub enum Effect {
     Speak(String),
     StopSpeaking,
     Think {
+        /// Numbered from 1; every event of this brain task carries it back.
+        turn: u64,
         utterance: String,
         screen_summary: String,
         history: Vec<Turn>,
@@ -76,6 +99,8 @@ pub enum Effect {
     Dispatch {
         action: Action,
         depth: u8,
+        /// The turn the action belongs to; its result carries it back.
+        turn: u64,
     },
     Screen(ScreenView),
     SetTimer {
@@ -89,6 +114,9 @@ pub enum Effect {
     Heard(String),
     /// Close JARVIS.
     Quit,
+    /// Words heard straight after an interruption were George's own and were dropped. No
+    /// text: the app only counts these.
+    OwnVoiceDropped,
 }
 
 /// Commands handled on the PC without the brain: instant and offline.
@@ -152,6 +180,47 @@ pub fn greeting(hour: u32, name: &str) -> String {
     format!("Good {part}, {name}. How can I help?")
 }
 
+/// The words of `text` for [`is_own_voice`]: lower-cased; apostrophes (`'` and `’`) deleted, so
+/// "it's" is the word "its"; every other character that is not a letter or a digit (any
+/// script) splits words, so "twenty-one" is "twenty" "one" and "3.5" is "3" "5".
+fn voice_words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .chars()
+        .filter(|c| *c != '\'' && *c != '\u{2019}')
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether `heard` is George's own `spoken` words picked up by the microphone: `heard` has at
+/// least 2 words and at least 70% of them occur in `spoken` in the same order (the longest
+/// common subsequence of words, over the words in `heard`). Words as [`voice_words`] makes them.
+/// Cost: words(heard) × words(spoken) steps, one row of memory.
+pub fn is_own_voice(heard: &str, spoken: &str) -> bool {
+    let heard = voice_words(heard);
+    if heard.len() < 2 {
+        return false;
+    }
+    let spoken = voice_words(spoken);
+    // row[j] = LCS of the spoken words seen so far and heard[..j].
+    let mut row = vec![0usize; heard.len() + 1];
+    for s in &spoken {
+        let mut diagonal = 0;
+        for (j, h) in heard.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = if s == h {
+                diagonal + 1
+            } else {
+                above.max(row[j])
+            };
+            diagonal = above;
+        }
+    }
+    row[heard.len()] * 10 >= heard.len() * 7
+}
+
 pub struct Coordinator {
     user_name: String,
     mode: Mode,
@@ -161,6 +230,17 @@ pub struct Coordinator {
     retried: bool,
     timer_id: u64,
     video_skips: u8,
+    /// The current turn: issued when a `Think` is emitted, current until the next `Think` or
+    /// until an interruption abandons it. 0 when there is none; 0 never matches a brain event.
+    turn: u64,
+    /// The last turn number issued.
+    turns_issued: u64,
+    /// The text of every `Effect::Speak` since the last accepted request or wake, capped to the
+    /// last `OWN_VOICE_MEMORY_WORDS` words. Never logged: `Coordinator` has no `Debug`.
+    last_spoken: String,
+    /// Set by `Event::Interrupted`: the next utterance is checked against `last_spoken`.
+    own_voice_armed: bool,
+    talk_over: bool,
 }
 
 impl Coordinator {
@@ -174,7 +254,18 @@ impl Coordinator {
             retried: false,
             timer_id: 0,
             video_skips: 0,
+            turn: 0,
+            turns_issued: 0,
+            last_spoken: String::new(),
+            own_voice_armed: false,
+            talk_over: false,
         }
+    }
+
+    /// With talk-over on, an utterance heard while thinking (not George's own words) abandons
+    /// the turn and becomes the next request. Off by default.
+    pub fn set_talk_over(&mut self, on: bool) {
+        self.talk_over = on;
     }
 
     pub fn mode(&self) -> Mode {
@@ -201,8 +292,9 @@ impl Coordinator {
                     self.wake(hour, &mut fx);
                 }
             }
-            Event::Utterance(text) => self.on_utterance(text, &mut fx),
+            Event::Utterance(text) => self.on_spoken(text, &mut fx),
             Event::Typed(text) => {
+                self.own_voice_armed = false;
                 let stays_off = local_command(&text) == Some(LocalCommand::StopListening);
                 if self.mode == Mode::MicOff && !text.trim().is_empty() && !stays_off {
                     // As a tap would, without the greeting: this is the request itself.
@@ -212,16 +304,26 @@ impl Coordinator {
                 }
                 self.on_utterance(text, &mut fx);
             }
-            Event::BrainSpeech(text) => {
-                if !self.reply_so_far.is_empty() {
-                    self.reply_so_far.push(' ');
+            Event::BrainSpeech { turn, text } => {
+                if self.is_current_brain_turn(turn) {
+                    if !self.reply_so_far.is_empty() {
+                        self.reply_so_far.push(' ');
+                    }
+                    self.reply_so_far.push_str(text.trim());
+                    self.speak(text, &mut fx);
                 }
-                self.reply_so_far.push_str(text.trim());
-                fx.push(Effect::Speak(text));
             }
-            Event::BrainAction(action) => fx.push(Effect::Dispatch { action, depth: 0 }),
-            Event::BrainDone => {
-                if self.mode == Mode::Thinking {
+            Event::BrainAction { turn, action } => {
+                if self.is_current_brain_turn(turn) {
+                    fx.push(Effect::Dispatch {
+                        action,
+                        depth: 0,
+                        turn,
+                    });
+                }
+            }
+            Event::BrainDone { turn } => {
+                if self.is_current_brain_turn(turn) && self.mode == Mode::Thinking {
                     let reply = std::mem::take(&mut self.reply_so_far);
                     if !reply.is_empty() {
                         self.remember(Role::Assistant, reply);
@@ -230,45 +332,69 @@ impl Coordinator {
                     self.start_timer(Timer::FollowUp, FOLLOW_UP_WINDOW, &mut fx);
                 }
             }
-            Event::BrainFailed => {
-                self.reply_so_far.clear();
-                fx.push(Effect::Speak(
-                    "Sorry, I can't reach my brain just now. Please try again in a moment.".into(),
-                ));
-                self.set_mode(Mode::Idle, &mut fx);
+            Event::BrainFailed { turn } => {
+                if self.is_current_brain_turn(turn) {
+                    self.reply_so_far.clear();
+                    self.speak(
+                        "Sorry, I can't reach my brain just now. Please try again in a moment."
+                            .into(),
+                        &mut fx,
+                    );
+                    self.set_mode(Mode::Idle, &mut fx);
+                }
             }
-            Event::ActionDone { output, depth } => {
+            Event::ActionDone {
+                output,
+                depth,
+                turn,
+            } => {
+                // The action happened: the screen shows it even for a talked-over turn.
                 if !output.updates.is_empty() {
                     for u in output.updates {
                         self.screen.apply(u);
                     }
                     fx.push(Effect::Screen(self.screen.view()));
                 }
+                // But only the current turn speaks or goes on.
+                if turn != self.turn {
+                    return fx;
+                }
                 if let Some(s) = output.speech {
-                    fx.push(Effect::Speak(s));
+                    self.speak(s, &mut fx);
                 }
                 if depth == 0 {
                     for action in output.follow_up {
-                        fx.push(Effect::Dispatch { action, depth: 1 });
+                        fx.push(Effect::Dispatch {
+                            action,
+                            depth: 1,
+                            turn,
+                        });
                     }
                 }
             }
-            Event::ActionFailed(msg) => fx.push(Effect::Speak(msg)),
+            Event::ActionFailed { turn, message } => {
+                if turn == self.turn {
+                    self.speak(message, &mut fx);
+                }
+            }
             Event::VideoFailed => {
                 if self.video_skips < MAX_VIDEO_SKIPS {
                     self.video_skips += 1;
                     fx.push(Effect::Dispatch {
                         action: Action::new("next_channel", serde_json::json!({})),
                         depth: 1,
+                        turn: self.turn,
                     });
                 } else {
                     self.video_skips = 0;
-                    fx.push(Effect::Speak(
+                    self.speak(
                         "None of the live channels will play right now.".into(),
-                    ));
+                        &mut fx,
+                    );
                     fx.push(Effect::Dispatch {
                         action: Action::new("close_panel", serde_json::json!({ "which": "video" })),
                         depth: 1,
+                        turn: self.turn,
                     });
                 }
             }
@@ -282,15 +408,94 @@ impl Coordinator {
                     self.set_mode(Mode::Idle, &mut fx);
                 }
             }
+            Event::Interrupted => {
+                // Always: the voice helper moves on to its next turn on this stop.
+                self.own_voice_armed = true;
+                match self.mode {
+                    Mode::Thinking => self.abandon_turn(&mut fx),
+                    Mode::Listening => {
+                        fx.push(Effect::StopSpeaking);
+                        self.start_timer(Timer::Listen, LISTEN_TIMEOUT, &mut fx);
+                    }
+                    Mode::FollowUp => {
+                        fx.push(Effect::StopSpeaking);
+                        self.start_timer(Timer::FollowUp, FOLLOW_UP_WINDOW, &mut fx);
+                    }
+                    Mode::Idle | Mode::MicOff => fx.push(Effect::StopSpeaking),
+                }
+            }
         }
         fx
     }
 
     fn wake(&mut self, hour: u32, fx: &mut Vec<Effect>) {
         self.retried = false;
-        fx.push(Effect::Speak(greeting(hour, &self.user_name)));
+        self.own_voice_armed = false;
+        self.last_spoken.clear();
+        self.speak(greeting(hour, &self.user_name), fx);
         self.set_mode(Mode::Listening, fx);
         self.start_timer(Timer::Listen, LISTEN_TIMEOUT, fx);
+    }
+
+    /// A brain event counts only for the current turn; turn 0 never does.
+    fn is_current_brain_turn(&self, turn: u64) -> bool {
+        turn != 0 && turn == self.turn
+    }
+
+    /// Every `Effect::Speak` goes through here, so `last_spoken` misses nothing George says.
+    fn speak(&mut self, text: String, fx: &mut Vec<Effect>) {
+        if !self.last_spoken.is_empty() {
+            self.last_spoken.push(' ');
+        }
+        self.last_spoken.push_str(text.trim());
+        let words = self.last_spoken.split_whitespace().count();
+        if words > OWN_VOICE_MEMORY_WORDS {
+            self.last_spoken = self
+                .last_spoken
+                .split_whitespace()
+                .skip(words - OWN_VOICE_MEMORY_WORDS)
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+        fx.push(Effect::Speak(text));
+    }
+
+    /// The talked-over turn is dropped: its number retired, its reply forgotten, George
+    /// stopped, and the words that follow taken as the next request.
+    fn abandon_turn(&mut self, fx: &mut Vec<Effect>) {
+        self.turn = 0;
+        self.reply_so_far.clear();
+        fx.push(Effect::StopSpeaking);
+        self.set_mode(Mode::Listening, fx);
+        self.start_timer(Timer::Listen, LISTEN_TIMEOUT, fx);
+    }
+
+    /// Something heard. George's own words, picked up by the microphone, never become a
+    /// request: checked straight after an interruption, and (with talk-over on) while thinking.
+    fn on_spoken(&mut self, text: String, fx: &mut Vec<Effect>) {
+        let armed = std::mem::take(&mut self.own_voice_armed);
+        if self.mode == Mode::Thinking {
+            if !self.talk_over || text.trim().is_empty() {
+                return;
+            }
+            if is_own_voice(&text, &self.last_spoken) {
+                // His own sound: the turn goes on.
+                fx.push(Effect::OwnVoiceDropped);
+                return;
+            }
+            self.abandon_turn(fx);
+            self.on_utterance(text, fx);
+            return;
+        }
+        if armed && self.mode != Mode::MicOff && is_own_voice(&text, &self.last_spoken) {
+            fx.push(Effect::OwnVoiceDropped);
+            if matches!(self.mode, Mode::Listening | Mode::FollowUp) {
+                self.set_mode(Mode::FollowUp, fx);
+                self.start_timer(Timer::FollowUp, FOLLOW_UP_WINDOW, fx);
+            }
+            return;
+        }
+        self.on_utterance(text, fx);
     }
 
     fn on_utterance(&mut self, text: String, fx: &mut Vec<Effect>) {
@@ -301,7 +506,7 @@ impl Coordinator {
         if text.is_empty() {
             if self.mode == Mode::Listening && !self.retried {
                 self.retried = true;
-                fx.push(Effect::Speak("Sorry, I didn't catch that.".into()));
+                self.speak("Sorry, I didn't catch that.".into(), fx);
                 self.start_timer(Timer::Listen, LISTEN_TIMEOUT, fx);
             } else {
                 self.set_mode(Mode::Idle, fx);
@@ -310,6 +515,9 @@ impl Coordinator {
         }
         fx.push(Effect::Heard(text.clone()));
         self.video_skips = 0;
+        // A request is accepted (a local command or a `Think`): what George said before it
+        // is no longer what the microphone could pick up.
+        self.last_spoken.clear();
         match local_command(&text) {
             Some(LocalCommand::StopTalking) => {
                 fx.push(Effect::StopSpeaking);
@@ -324,20 +532,25 @@ impl Coordinator {
             }
             Some(LocalCommand::Quit) => {
                 fx.push(Effect::StopSpeaking);
-                fx.push(Effect::Speak(format!("Goodbye, {}.", self.user_name)));
+                let goodbye = format!("Goodbye, {}.", self.user_name);
+                self.speak(goodbye, fx);
                 fx.push(Effect::Quit);
             }
             Some(LocalCommand::StopListening) => {
                 fx.push(Effect::StopSpeaking);
-                fx.push(Effect::Speak(
+                self.speak(
                     "Microphone off. Tap the screen when you need me.".into(),
-                ));
+                    fx,
+                );
                 fx.push(Effect::Mic(false));
                 self.set_mode(Mode::MicOff, fx);
             }
             None => {
                 fx.push(Effect::StopSpeaking);
+                self.turns_issued += 1;
+                self.turn = self.turns_issued;
                 fx.push(Effect::Think {
+                    turn: self.turn,
                     utterance: text.clone(),
                     screen_summary: self.screen.summary(),
                     history: self.history.clone(),
@@ -406,6 +619,7 @@ mod tests {
                 utterance,
                 screen_summary,
                 history,
+                ..
             } => Some((utterance.clone(), screen_summary.clone(), history.clone())),
             _ => None,
         })
@@ -462,7 +676,8 @@ mod tests {
         assert_eq!(dispatched(&fx), vec!["next_channel"]);
         assert!(fx.contains(&Effect::Dispatch {
             action: Action::new("next_channel", json!({})),
-            depth: 1
+            depth: 1,
+            turn: 0
         }));
     }
 
@@ -566,15 +781,22 @@ mod tests {
         let mut c = Coordinator::new("Manj");
         c.step(Event::Utterance("news".into()));
         assert_eq!(
-            spoken(&c.step(Event::BrainSpeech("Right away.".into()))),
+            spoken(&c.step(Event::BrainSpeech {
+                turn: 1,
+                text: "Right away.".into()
+            })),
             vec!["Right away."]
         );
         let a = Action::new("show_news", json!({}));
         assert_eq!(
-            c.step(Event::BrainAction(a.clone())),
+            c.step(Event::BrainAction {
+                turn: 1,
+                action: a.clone()
+            }),
             vec![Effect::Dispatch {
                 action: a,
-                depth: 0
+                depth: 0,
+                turn: 1
             }]
         );
     }
@@ -585,6 +807,7 @@ mod tests {
         let fx = c.step(Event::ActionDone {
             output: news_output(),
             depth: 0,
+            turn: 0,
         });
         assert!(fx
             .iter()
@@ -592,7 +815,8 @@ mod tests {
         assert_eq!(spoken(&fx), vec!["Here is today's news."]);
         assert!(fx.contains(&Effect::Dispatch {
             action: Action::new("play_live_tv", json!({})),
-            depth: 1
+            depth: 1,
+            turn: 0
         }));
         assert_eq!(c.screen().card(1).unwrap().title, "Monsoon arrives");
 
@@ -600,6 +824,7 @@ mod tests {
         let fx = c.step(Event::ActionDone {
             output: news_output(),
             depth: 1,
+            turn: 0,
         });
         assert!(!fx.iter().any(|e| matches!(e, Effect::Dispatch { .. })));
     }
@@ -608,7 +833,7 @@ mod tests {
     fn after_the_reply_jarvis_keeps_listening_for_a_follow_up() {
         let mut c = Coordinator::new("Manj");
         c.step(Event::Utterance("news".into()));
-        let fx = c.step(Event::BrainDone);
+        let fx = c.step(Event::BrainDone { turn: 1 });
         assert_eq!(c.mode(), Mode::FollowUp);
         let id = timer_of(&fx, Timer::FollowUp).expect("follow-up timer");
 
@@ -617,7 +842,7 @@ mod tests {
         assert!(think_of(&fx).is_some());
 
         // The earlier follow-up timer is now stale and must be ignored.
-        c.step(Event::BrainDone);
+        c.step(Event::BrainDone { turn: 2 });
         c.step(Event::Timeout {
             timer: Timer::FollowUp,
             id,
@@ -629,7 +854,7 @@ mod tests {
     fn follow_up_window_closes_to_idle() {
         let mut c = Coordinator::new("Manj");
         c.step(Event::Utterance("news".into()));
-        let id = timer_of(&c.step(Event::BrainDone), Timer::FollowUp).unwrap();
+        let id = timer_of(&c.step(Event::BrainDone { turn: 1 }), Timer::FollowUp).unwrap();
         c.step(Event::Timeout {
             timer: Timer::FollowUp,
             id,
@@ -641,8 +866,11 @@ mod tests {
     fn conversation_history_is_sent_with_the_next_request() {
         let mut c = Coordinator::new("Manj");
         c.step(Event::Utterance("bring me the news".into()));
-        c.step(Event::BrainSpeech("Here you are.".into()));
-        c.step(Event::BrainDone);
+        c.step(Event::BrainSpeech {
+            turn: 1,
+            text: "Here you are.".into(),
+        });
+        c.step(Event::BrainDone { turn: 1 });
         let (_, _, history) = think_of(&c.step(Event::Utterance("open two".into()))).unwrap();
         assert_eq!(
             history,
@@ -665,7 +893,7 @@ mod tests {
     fn brain_failure_apologises_and_returns_to_idle() {
         let mut c = Coordinator::new("Manj");
         c.step(Event::Utterance("news".into()));
-        let fx = c.step(Event::BrainFailed);
+        let fx = c.step(Event::BrainFailed { turn: 1 });
         assert_eq!(
             spoken(&fx),
             vec!["Sorry, I can't reach my brain just now. Please try again in a moment."]
@@ -676,9 +904,10 @@ mod tests {
     #[test]
     fn action_failure_is_spoken() {
         let mut c = Coordinator::new("Manj");
-        let fx = c.step(Event::ActionFailed(
-            "There's no story number nine on screen.".into(),
-        ));
+        let fx = c.step(Event::ActionFailed {
+            turn: 0,
+            message: "There's no story number nine on screen.".into(),
+        });
         assert_eq!(spoken(&fx), vec!["There's no story number nine on screen."]);
     }
 
@@ -702,6 +931,7 @@ mod tests {
         c.step(Event::ActionDone {
             output: news_output(),
             depth: 1,
+            turn: 0,
         });
         let fx = c.step(Event::Utterance("clear the screen".into()));
         assert!(think_of(&fx).is_none(), "no brain call");
@@ -779,5 +1009,629 @@ mod tests {
         let fx = c.step(Event::Tap { hour: 9 });
         assert!(fx.contains(&Effect::Mic(true)));
         assert_eq!(c.mode(), Mode::Listening);
+    }
+
+    // ── turns and interruptions ──────────────────────────────────
+
+    const REPLY: &str = "The old keeper climbed the long stairs every evening to light the lamp.";
+
+    fn think_turn(fx: &[Effect]) -> Option<u64> {
+        fx.iter().find_map(|e| match e {
+            Effect::Think { turn, .. } => Some(*turn),
+            _ => None,
+        })
+    }
+
+    fn dropped(fx: &[Effect]) -> usize {
+        fx.iter()
+            .filter(|e| matches!(e, Effect::OwnVoiceDropped))
+            .count()
+    }
+
+    fn stops(fx: &[Effect]) -> usize {
+        fx.iter()
+            .filter(|e| matches!(e, Effect::StopSpeaking))
+            .count()
+    }
+
+    /// A coordinator in `Thinking` on turn 1, with `REPLY` spoken so far.
+    fn mid_reply() -> Coordinator {
+        let mut c = Coordinator::new("Manj");
+        let fx = c.step(Event::Utterance("tell me a story".into()));
+        assert_eq!(think_turn(&fx), Some(1));
+        c.step(Event::BrainSpeech {
+            turn: 1,
+            text: REPLY.into(),
+        });
+        assert_eq!(c.mode(), Mode::Thinking);
+        c
+    }
+
+    #[test]
+    fn a_late_piece_of_an_abandoned_turn_is_not_spoken() {
+        let mut c = mid_reply();
+        let fx = c.step(Event::Interrupted);
+        assert_eq!(stops(&fx), 1);
+        assert_eq!(c.mode(), Mode::Listening);
+        let fx = c.step(Event::BrainSpeech {
+            turn: 1,
+            text: "And then the light went out.".into(),
+        });
+        assert!(fx.is_empty(), "{fx:?}");
+    }
+
+    #[test]
+    fn a_late_action_of_an_abandoned_turn_is_not_dispatched() {
+        let mut c = mid_reply();
+        c.step(Event::Interrupted);
+        let fx = c.step(Event::BrainAction {
+            turn: 1,
+            action: Action::new("show_news", json!({})),
+        });
+        assert!(fx.is_empty(), "{fx:?}");
+    }
+
+    #[test]
+    fn a_late_done_of_an_abandoned_turn_changes_nothing() {
+        let mut c = mid_reply();
+        c.step(Event::Interrupted);
+        let fx = c.step(Event::BrainDone { turn: 1 });
+        assert!(fx.is_empty(), "{fx:?}");
+        assert_eq!(c.mode(), Mode::Listening);
+        let (_, _, history) =
+            think_of(&c.step(Event::Utterance("what time is it".into()))).unwrap();
+        assert_eq!(
+            history,
+            vec![Turn {
+                role: Role::User,
+                text: "tell me a story".into()
+            }],
+            "no assistant entry for the abandoned turn"
+        );
+    }
+
+    #[test]
+    fn the_words_after_an_interruption_become_the_next_request() {
+        let mut c = mid_reply();
+        c.step(Event::Interrupted);
+        let fx = c.step(Event::Utterance("what time is it in Lisbon".into()));
+        assert_eq!(think_turn(&fx), Some(2));
+        assert!(fx.contains(&Effect::Heard("what time is it in Lisbon".into())));
+        assert_eq!(c.mode(), Mode::Thinking);
+        // The new turn's reply is spoken as usual.
+        let fx = c.step(Event::BrainSpeech {
+            turn: 2,
+            text: "It's nine.".into(),
+        });
+        assert_eq!(spoken(&fx), vec!["It's nine."]);
+    }
+
+    #[test]
+    fn an_interruption_with_no_words_returns_to_idle_after_the_listen_timeout() {
+        let mut c = mid_reply();
+        let fx = c.step(Event::Interrupted);
+        let id = timer_of(&fx, Timer::Listen).expect("listen timer");
+        let fx = c.step(Event::Timeout {
+            timer: Timer::Listen,
+            id,
+        });
+        assert!(spoken(&fx).is_empty());
+        assert_eq!(c.mode(), Mode::Idle);
+    }
+
+    #[test]
+    fn interrupted_outside_thinking_only_stops_the_voice() {
+        // Idle.
+        let mut c = Coordinator::new("Manj");
+        assert_eq!(c.step(Event::Interrupted), vec![Effect::StopSpeaking]);
+        assert_eq!(c.mode(), Mode::Idle);
+
+        // Listening: the listen timer starts again, so the words that follow aren't cut off.
+        let mut c = Coordinator::new("Manj");
+        let old = timer_of(&c.step(Event::Wake { hour: 9 }), Timer::Listen).unwrap();
+        let fx = c.step(Event::Interrupted);
+        assert_eq!(stops(&fx), 1);
+        assert!(think_of(&fx).is_none() && spoken(&fx).is_empty());
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Status(_))));
+        let new = timer_of(&fx, Timer::Listen).expect("listen timer restarted");
+        assert_ne!(new, old);
+        c.step(Event::Timeout {
+            timer: Timer::Listen,
+            id: old,
+        });
+        assert_eq!(c.mode(), Mode::Listening, "the old timer is stale");
+
+        // FollowUp: the follow-up timer starts again.
+        let mut c = Coordinator::new("Manj");
+        c.step(Event::Utterance("news".into()));
+        let old = timer_of(&c.step(Event::BrainDone { turn: 1 }), Timer::FollowUp).unwrap();
+        let fx = c.step(Event::Interrupted);
+        assert_eq!(stops(&fx), 1);
+        assert!(think_of(&fx).is_none() && spoken(&fx).is_empty());
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Status(_))));
+        let new = timer_of(&fx, Timer::FollowUp).expect("follow-up timer restarted");
+        assert_ne!(new, old);
+        assert_eq!(c.mode(), Mode::FollowUp);
+
+        // MicOff.
+        let mut c = Coordinator::new("Manj");
+        c.step(Event::Utterance("stop listening".into()));
+        assert_eq!(c.step(Event::Interrupted), vec![Effect::StopSpeaking]);
+        assert_eq!(c.mode(), Mode::MicOff);
+    }
+
+    #[test]
+    fn with_talk_over_on_an_utterance_while_thinking_abandons_the_turn_and_becomes_the_request() {
+        let mut c = mid_reply();
+        c.set_talk_over(true);
+        let fx = c.step(Event::Utterance("what time is it in Lisbon".into()));
+        assert!(fx.contains(&Effect::StopSpeaking));
+        assert_eq!(think_turn(&fx), Some(2));
+        assert_eq!(c.mode(), Mode::Thinking);
+        // Turn 1 is gone.
+        assert!(c
+            .step(Event::BrainSpeech {
+                turn: 1,
+                text: "more".into()
+            })
+            .is_empty());
+        assert!(c.step(Event::BrainDone { turn: 1 }).is_empty());
+        assert_eq!(c.mode(), Mode::Thinking);
+        // A typed line while thinking stays ignored with talk-over on.
+        assert!(c.step(Event::Typed("and the weather".into())).is_empty());
+    }
+
+    #[test]
+    fn with_talk_over_on_georges_own_words_while_thinking_are_dropped_and_the_turn_goes_on() {
+        let mut c = mid_reply();
+        c.set_talk_over(true);
+        let fx = c.step(Event::Utterance(
+            "climbed the long stairs every evening".into(),
+        ));
+        assert_eq!(fx, vec![Effect::OwnVoiceDropped]);
+        assert_eq!(c.mode(), Mode::Thinking);
+        assert_eq!(
+            spoken(&c.step(Event::BrainSpeech {
+                turn: 1,
+                text: "The end.".into()
+            })),
+            vec!["The end."]
+        );
+    }
+
+    #[test]
+    fn with_talk_over_off_an_utterance_while_thinking_is_ignored() {
+        let mut c = mid_reply();
+        assert!(c
+            .step(Event::Utterance("what time is it in Lisbon".into()))
+            .is_empty());
+        assert_eq!(c.mode(), Mode::Thinking);
+        c.set_talk_over(true);
+        c.set_talk_over(false);
+        assert!(c
+            .step(Event::Utterance("what time is it in Lisbon".into()))
+            .is_empty());
+        assert_eq!(
+            spoken(&c.step(Event::BrainSpeech {
+                turn: 1,
+                text: "The end.".into()
+            })),
+            vec!["The end."],
+            "turn 1 is still current"
+        );
+    }
+
+    #[test]
+    fn a_failure_of_an_abandoned_turn_says_nothing() {
+        let mut c = mid_reply();
+        c.step(Event::Interrupted);
+        let fx = c.step(Event::BrainFailed { turn: 1 });
+        assert!(fx.is_empty(), "{fx:?}");
+        assert_eq!(c.mode(), Mode::Listening);
+    }
+
+    #[test]
+    fn turn_zero_and_unknown_turns_never_match_a_brain_event() {
+        let mut c = Coordinator::new("Manj");
+        assert!(c
+            .step(Event::BrainSpeech {
+                turn: 0,
+                text: "x".into()
+            })
+            .is_empty());
+        assert!(c.step(Event::BrainFailed { turn: 0 }).is_empty());
+        c.step(Event::Utterance("news".into()));
+        assert!(c
+            .step(Event::BrainSpeech {
+                turn: 2,
+                text: "x".into()
+            })
+            .is_empty());
+        assert!(c.step(Event::BrainDone { turn: 0 }).is_empty());
+        assert_eq!(c.mode(), Mode::Thinking);
+    }
+
+    #[test]
+    fn is_own_voice_matches_georges_words_in_order() {
+        let table: &[(&str, &str, bool)] = &[
+            // The brief's table.
+            (REPLY, "climbed the long stairs every evening", true),
+            (REPLY, "the long stairs every evening to light", true),
+            (REPLY, "keeper climbed the stares every evening", true),
+            (REPLY, "stop", false),
+            (REPLY, "what time is it in Lisbon", false),
+            (REPLY, "tell me about the lamp", false),
+            ("", "climbed the long stairs every evening", false),
+            // Order matters: the same words reversed are not a long run in order.
+            (REPLY, "evening every stairs long the climbed", false),
+            // Case and punctuation are ignored.
+            (REPLY, "CLIMBED, the long... stairs!", true),
+            // Exactly 70%: 7 of 10 heard words in order.
+            (
+                REPLY,
+                "keeper climbed the long stairs every evening one two three",
+                true,
+            ),
+            // Just under: 6 of 9 is 66%.
+            (
+                REPLY,
+                "keeper climbed the long stairs every one two three",
+                false,
+            ),
+            // Apostrophes are deleted, not split on: "it's" is "its" (either spelling).
+            ("It's twenty-one degrees.", "its twenty one degrees", true),
+            ("Its twenty one degrees.", "it’s twenty-one", true),
+            ("It's twenty-one degrees.", "it is twenty one", false),
+            // Hyphens and other punctuation split words; digits are words.
+            ("Turn left in 3.5 kilometres.", "in 3 5 kilometres", true),
+            // Digits are not spelled-out numbers: "three point five" is not "3.5".
+            (
+                "Turn left in 3.5 kilometres.",
+                "three point five kilometres",
+                false,
+            ),
+            // Letters beyond ASCII are letters, lower-cased.
+            ("Café Müller opens at nine.", "CAFÉ MÜLLER opens", true),
+            // Nothing but punctuation is no words.
+            (REPLY, "... !", false),
+        ];
+        for (spoken, heard, want) in table {
+            assert_eq!(
+                is_own_voice(heard, spoken),
+                *want,
+                "heard {heard:?} in {spoken:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn georges_own_words_after_an_interruption_are_dropped_and_not_sent() {
+        let mut c = Coordinator::new("Manj");
+        c.step(Event::Utterance("tell me a story".into()));
+        c.step(Event::BrainSpeech {
+            turn: 1,
+            text: "The old keeper climbed the long stairs".into(),
+        });
+        c.step(Event::BrainSpeech {
+            turn: 1,
+            text: "every evening to light the lamp.".into(),
+        });
+        c.step(Event::Interrupted);
+        let fx = c.step(Event::Utterance(
+            "the long stairs every evening to light".into(),
+        ));
+        assert!(think_of(&fx).is_none());
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Heard(_))));
+        assert_eq!(dropped(&fx), 1);
+        assert_eq!(c.mode(), Mode::FollowUp);
+        assert!(timer_of(&fx, Timer::FollowUp).is_some());
+    }
+
+    #[test]
+    fn a_real_request_after_an_interruption_is_still_taken() {
+        let mut c = mid_reply();
+        c.step(Event::Interrupted);
+        let fx = c.step(Event::Utterance("tell me about the lamp".into()));
+        assert_eq!(dropped(&fx), 0);
+        assert_eq!(think_turn(&fx), Some(2));
+    }
+
+    #[test]
+    fn own_voice_is_only_checked_straight_after_an_interruption() {
+        let mut c = mid_reply();
+        c.step(Event::BrainDone { turn: 1 });
+        assert_eq!(c.mode(), Mode::FollowUp);
+        // No interruption: the same words, said as a request, are taken.
+        let fx = c.step(Event::Utterance(
+            "climbed the long stairs every evening".into(),
+        ));
+        assert_eq!(dropped(&fx), 0);
+        assert_eq!(think_turn(&fx), Some(2));
+    }
+
+    #[test]
+    fn the_greeting_cut_off_by_itself_is_dropped() {
+        let mut c = Coordinator::new("Manj");
+        c.step(Event::Wake { hour: 20 });
+        c.step(Event::Interrupted);
+        let fx = c.step(Event::Utterance("good evening manj how can i help".into()));
+        assert!(think_of(&fx).is_none());
+        assert_eq!(dropped(&fx), 1);
+        assert_eq!(c.mode(), Mode::FollowUp);
+    }
+
+    #[test]
+    fn a_reply_still_being_spoken_after_done_is_dropped_then_a_real_request_is_taken() {
+        let mut c = mid_reply();
+        c.step(Event::BrainDone { turn: 1 });
+        assert_eq!(c.mode(), Mode::FollowUp);
+        c.step(Event::Interrupted);
+        let fx = c.step(Event::Utterance("every evening to light the lamp".into()));
+        assert!(think_of(&fx).is_none());
+        assert_eq!(dropped(&fx), 1);
+        assert_eq!(c.mode(), Mode::FollowUp);
+        let fx = c.step(Event::Utterance("what time is it in Lisbon".into()));
+        assert_eq!(think_turn(&fx), Some(2));
+    }
+
+    #[test]
+    fn an_actions_speech_cut_off_by_itself_is_dropped() {
+        let mut c = Coordinator::new("Manj");
+        c.step(Event::Utterance("bring me the news".into()));
+        c.step(Event::BrainAction {
+            turn: 1,
+            action: Action::new("show_news", json!({})),
+        });
+        c.step(Event::BrainDone { turn: 1 });
+        let fx = c.step(Event::ActionDone {
+            output: news_output(),
+            depth: 0,
+            turn: 1,
+        });
+        assert_eq!(spoken(&fx), vec!["Here is today's news."]);
+        c.step(Event::Interrupted);
+        let fx = c.step(Event::Utterance("here is today's news".into()));
+        assert!(think_of(&fx).is_none());
+        assert_eq!(dropped(&fx), 1);
+    }
+
+    #[test]
+    fn an_apology_cut_off_by_itself_is_dropped() {
+        let mut c = Coordinator::new("Manj");
+        c.step(Event::Utterance("news".into()));
+        c.step(Event::BrainFailed { turn: 1 });
+        assert_eq!(c.mode(), Mode::Idle);
+        c.step(Event::Interrupted);
+        let fx = c.step(Event::Utterance("sorry i can't reach my brain".into()));
+        assert!(think_of(&fx).is_none());
+        assert_eq!(dropped(&fx), 1);
+        assert_eq!(c.mode(), Mode::Idle, "idle stays idle");
+    }
+
+    #[test]
+    fn one_unrelated_utterance_disarms_the_check() {
+        // Every non-empty request resets what George has said, so the check being disarmed
+        // shows only after an utterance that is not a request: a dropped one, or silence.
+        let mut c = mid_reply();
+        c.step(Event::BrainDone { turn: 1 });
+        c.step(Event::Interrupted);
+        assert_eq!(
+            dropped(&c.step(Event::Utterance(
+                "climbed the long stairs every evening".into()
+            ))),
+            1
+        );
+        // The very next utterance is not checked, even if it is George's words.
+        let fx = c.step(Event::Utterance(
+            "climbed the long stairs every evening".into(),
+        ));
+        assert_eq!(dropped(&fx), 0);
+        assert_eq!(think_turn(&fx), Some(2));
+
+        let mut c = mid_reply();
+        c.step(Event::BrainDone { turn: 1 });
+        c.step(Event::Interrupted);
+        c.step(Event::Utterance("  ".into()));
+        let fx = c.step(Event::Utterance(
+            "climbed the long stairs every evening".into(),
+        ));
+        assert_eq!(dropped(&fx), 0);
+        assert_eq!(think_turn(&fx), Some(2));
+    }
+
+    #[test]
+    fn a_tap_or_a_typed_line_disarms_the_check() {
+        // Tap.
+        let mut c = Coordinator::new("Manj");
+        c.step(Event::Wake { hour: 20 });
+        c.step(Event::Interrupted);
+        c.step(Event::Tap { hour: 20 });
+        let fx = c.step(Event::Utterance("good evening manj how can i help".into()));
+        assert_eq!(dropped(&fx), 0);
+        assert!(think_of(&fx).is_some());
+
+        // Typed (even an empty line).
+        let mut c = mid_reply();
+        c.step(Event::BrainDone { turn: 1 });
+        c.step(Event::Interrupted);
+        c.step(Event::Typed("  ".into()));
+        let fx = c.step(Event::Utterance(
+            "climbed the long stairs every evening".into(),
+        ));
+        assert_eq!(dropped(&fx), 0);
+        assert!(think_of(&fx).is_some());
+    }
+
+    #[test]
+    fn a_typed_line_is_never_checked_for_own_voice() {
+        let mut c = mid_reply();
+        c.step(Event::BrainDone { turn: 1 });
+        c.step(Event::Interrupted);
+        let fx = c.step(Event::Typed("climbed the long stairs every evening".into()));
+        assert_eq!(dropped(&fx), 0);
+        assert_eq!(think_turn(&fx), Some(2));
+    }
+
+    #[test]
+    fn a_real_request_after_an_interruption_in_follow_up_is_taken() {
+        let mut c = mid_reply();
+        c.step(Event::BrainDone { turn: 1 });
+        c.step(Event::Interrupted);
+        let fx = c.step(Event::Utterance("what time is it in Lisbon".into()));
+        assert_eq!(dropped(&fx), 0);
+        assert!(fx.contains(&Effect::Heard("what time is it in Lisbon".into())));
+        assert_eq!(think_turn(&fx), Some(2));
+    }
+
+    #[test]
+    fn a_new_request_resets_what_george_has_said() {
+        let mut c = mid_reply();
+        c.step(Event::BrainDone { turn: 1 });
+        c.step(Event::Utterance("and then".into()));
+        c.step(Event::BrainSpeech {
+            turn: 2,
+            text: "Nothing more happened.".into(),
+        });
+        c.step(Event::BrainDone { turn: 2 });
+        c.step(Event::Interrupted);
+        // Words of the older reply are not George's latest: taken as a request.
+        let fx = c.step(Event::Utterance(
+            "climbed the long stairs every evening".into(),
+        ));
+        assert_eq!(dropped(&fx), 0);
+        assert_eq!(think_turn(&fx), Some(3));
+        // A local command resets it too.
+        let mut c = mid_reply();
+        c.step(Event::BrainDone { turn: 1 });
+        c.step(Event::Utterance("clear the screen".into()));
+        c.step(Event::Interrupted);
+        let fx = c.step(Event::Utterance(
+            "climbed the long stairs every evening".into(),
+        ));
+        assert_eq!(dropped(&fx), 0);
+    }
+
+    #[test]
+    fn what_george_has_said_is_capped() {
+        let mut c = Coordinator::new("Manj");
+        c.step(Event::Utterance("tell me a long story".into()));
+        c.step(Event::BrainSpeech {
+            turn: 1,
+            text: "Alpha bravo charlie delta echo.".into(),
+        });
+        let filler = vec!["word"; OWN_VOICE_MEMORY_WORDS].join(" ");
+        c.step(Event::BrainSpeech {
+            turn: 1,
+            text: filler,
+        });
+        c.step(Event::BrainDone { turn: 1 });
+        c.step(Event::Interrupted);
+        // The first words fell out of the last 600.
+        let fx = c.step(Event::Utterance("alpha bravo charlie delta echo".into()));
+        assert_eq!(dropped(&fx), 0);
+        assert!(think_of(&fx).is_some());
+
+        // The last 600 words are kept.
+        let mut c = Coordinator::new("Manj");
+        c.step(Event::Utterance("tell me a long story".into()));
+        let filler = vec!["word"; OWN_VOICE_MEMORY_WORDS - 5].join(" ");
+        c.step(Event::BrainSpeech {
+            turn: 1,
+            text: filler,
+        });
+        c.step(Event::BrainSpeech {
+            turn: 1,
+            text: "Alpha bravo charlie delta echo.".into(),
+        });
+        c.step(Event::BrainDone { turn: 1 });
+        c.step(Event::Interrupted);
+        let fx = c.step(Event::Utterance("alpha bravo charlie delta echo".into()));
+        assert_eq!(dropped(&fx), 1);
+    }
+
+    // ── actions of a talked-over turn ────────────────────────────
+
+    #[test]
+    fn a_late_action_result_of_an_abandoned_turn_updates_the_screen_but_says_nothing_and_starts_no_follow_up(
+    ) {
+        let mut c = mid_reply();
+        c.step(Event::BrainAction {
+            turn: 1,
+            action: Action::new("show_news", json!({})),
+        });
+        c.step(Event::Interrupted);
+        let fx = c.step(Event::ActionDone {
+            output: news_output(),
+            depth: 0,
+            turn: 1,
+        });
+        assert!(fx
+            .iter()
+            .any(|e| matches!(e, Effect::Screen(v) if v.panels.len() == 1)));
+        assert_eq!(c.screen().card(1).unwrap().title, "Monsoon arrives");
+        assert!(spoken(&fx).is_empty(), "{fx:?}");
+        assert!(dispatched(&fx).is_empty(), "{fx:?}");
+    }
+
+    #[test]
+    fn a_late_action_failure_of_an_abandoned_turn_says_nothing() {
+        let mut c = mid_reply();
+        c.step(Event::Interrupted);
+        let fx = c.step(Event::ActionFailed {
+            turn: 1,
+            message: "There's no story number nine on screen.".into(),
+        });
+        assert!(fx.is_empty(), "{fx:?}");
+        // After a newer request the old turn's results are silent too.
+        let mut c = mid_reply();
+        c.step(Event::BrainDone { turn: 1 });
+        c.step(Event::Utterance("what time is it".into()));
+        let fx = c.step(Event::ActionFailed {
+            turn: 1,
+            message: "There's no story number nine on screen.".into(),
+        });
+        assert!(fx.is_empty(), "{fx:?}");
+    }
+
+    #[test]
+    fn a_late_action_result_of_a_finished_turn_still_speaks() {
+        let mut c = mid_reply();
+        c.step(Event::BrainDone { turn: 1 });
+        let fx = c.step(Event::ActionDone {
+            output: news_output(),
+            depth: 0,
+            turn: 1,
+        });
+        assert_eq!(spoken(&fx), vec!["Here is today's news."]);
+        assert!(fx.contains(&Effect::Dispatch {
+            action: Action::new("play_live_tv", json!({})),
+            depth: 1,
+            turn: 1
+        }));
+    }
+
+    #[test]
+    fn a_video_skip_belongs_to_the_current_turn() {
+        let mut c = mid_reply();
+        let fx = c.step(Event::VideoFailed);
+        assert!(fx.contains(&Effect::Dispatch {
+            action: Action::new("next_channel", json!({})),
+            depth: 1,
+            turn: 1
+        }));
+        c.step(Event::Interrupted);
+        let fx = c.step(Event::VideoFailed);
+        assert!(fx.contains(&Effect::Dispatch {
+            action: Action::new("next_channel", json!({})),
+            depth: 1,
+            turn: 0
+        }));
+        // With no current turn, the skip's own result still speaks.
+        let fx = c.step(Event::ActionDone {
+            output: news_output(),
+            depth: 1,
+            turn: 0,
+        });
+        assert_eq!(spoken(&fx), vec!["Here is today's news."]);
     }
 }
