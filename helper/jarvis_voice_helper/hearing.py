@@ -426,9 +426,12 @@ class PcmInput(BaseInputTransport):
         self._task: asyncio.Task | None = None
         self.frames_fed = 0  # frames handed to the gate
         self.sound_frames_fed = 0  # of those, frames of played audio (not filler silence)
+        self.first_sound_at: float | None = None  # when this stretch's first frame was fed
         self.idle = True  # nothing played is left to feed
 
     def play(self, pcm: bytes) -> None:
+        if self.idle:
+            self.first_sound_at = None  # a new stretch of played audio
         self._pending += pcm[: len(pcm) // 2 * 2]
         self.idle = not self._pending
 
@@ -468,6 +471,8 @@ class PcmInput(BaseInputTransport):
             )
             self.frames_fed += 1
             self.sound_frames_fed += sound
+            if sound and self.first_sound_at is None:
+                self.first_sound_at = time.monotonic()
             if not self._pending:
                 self.idle = True
             next_at += CHUNK_MS / 1000

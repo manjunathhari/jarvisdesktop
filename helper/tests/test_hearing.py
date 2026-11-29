@@ -1100,6 +1100,55 @@ def test_selftest_listen_fails_when_nothing_is_heard(tmp_path, capsys):
     assert "turn_started=yes" in err and "heard=no" in err
 
 
+def _lines(err: str) -> dict[str, str]:
+    return {
+        line.split("case=")[1].split()[0]: line
+        for line in err.splitlines()
+        if line.startswith("selftest-listen: case=")
+    }
+
+
+def test_selftest_listen_runs_a_plain_and_a_talk_over_case_and_prints_numbers_only(
+    tmp_path, capsys
+):
+    words = {lv: "The lighthouse keeper climbed the STAIRS." for lv in (3000, 6000, 9000)}
+    code, err = _selftest_listen(tmp_path, words, capsys)
+    assert code == 0, err
+    lines = _lines(err)
+    assert set(lines) == {"plain", "talk-over"}
+    assert "interrupted=no" in lines["plain"] and "words_ok=yes" in lines["plain"]
+    talk = lines["talk-over"]
+    assert "stage=done" in talk and "interrupted=yes interruptions=1" in talk
+    assert "words_ok=yes" in talk and "turns=1" in talk
+    stop_ms = int(talk.split("stop_ms=")[1].split()[0])
+    dip_ms = int(talk.split("dip_ms=")[1].split()[0])
+    assert 0 < dip_ms < stop_ms
+    assert "lighthouse" not in err.lower()
+
+
+def test_selftest_listen_fails_when_george_is_not_stopped(tmp_path, capsys):
+    """George's sentence (0.3 s) ends before the decision: heard, but nothing interrupted."""
+    from jarvis_voice_helper import selftest
+
+    words = {lv: "The lighthouse keeper climbed the STAIRS." for lv in (3000, 6000, 9000)}
+    voices = iter([FakeTTS(seconds=1.0, scale=1.0), FakeTTS(seconds=0.3, scale=1.0)])
+    code = selftest.run_listen(
+        "m",
+        "v",
+        str(tmp_path),
+        tts_factory=lambda _s: next(voices),  # the phrase, then George's sentence
+        stt_factory=lambda _s, gate: hearing.gated(ScriptedRecogniser)(gate=gate, words=words),
+        vad_factory=FakeVAD,
+        listen=listen_settings(whisper_path=str(tmp_path)),
+    )
+    err = capsys.readouterr().err
+    assert code == 1
+    lines = _lines(err)
+    assert "words_ok=yes" in lines["plain"]
+    assert "interrupted=no" in lines["talk-over"] and "words_ok=yes" in lines["talk-over"]
+    assert "stopped 0 times" in err
+
+
 # --- real speech detection and end of turn ----------------------------------------------------
 
 
@@ -1134,3 +1183,44 @@ def test_real_silero_and_smart_turn_find_one_finished_turn_in_georges_voice(tmp_
     assert code == 0, err
     assert "turn_started=yes" in err and "turn_ended=yes" in err and "turns=1" in err
     assert len(made[0].segments) >= 1
+
+
+@pytest.mark.needs_kokoro
+@pytest.mark.skipif(
+    not (os.environ.get("JARVIS_KOKORO_MODEL") and os.environ.get("JARVIS_KOKORO_VOICES")),
+    reason="JARVIS_KOKORO_MODEL/VOICES not set",
+)
+def test_real_silero_and_smart_turn_stop_george_when_talked_over(tmp_path, capsys):
+    """The self-test's talk-over case with real Kokoro, Silero and Smart Turn, fake recogniser:
+    George is stopped once, and the segment handed to the recogniser starts before the stop."""
+    from jarvis_voice_helper import selftest
+
+    class CountingRecogniser(ScriptedRecogniser):
+        async def run_stt(self, audio):
+            self.segments.append(len(audio) // 2 * 1000 // RATE)  # segment length in ms
+            yield TranscriptionFrame("the lighthouse keeper climbed the stairs", "", "now")
+
+    made = []
+
+    def stt_factory(_s, gate):
+        made.append(hearing.gated(CountingRecogniser)(gate=gate))
+        return made[-1]
+
+    code = selftest.run_listen(
+        os.environ["JARVIS_KOKORO_MODEL"],
+        os.environ["JARVIS_KOKORO_VOICES"],
+        str(tmp_path),
+        stt_factory=stt_factory,
+    )
+    err = capsys.readouterr().err
+    print(err, f"segments_ms={[m.segments for m in made]}", file=sys.__stderr__)
+    assert code == 0, err
+    talk = _lines(err)["talk-over"]
+    assert "interrupted=yes interruptions=1" in talk and "turns=1" in talk
+    stop_ms = int(talk.split("stop_ms=")[1].split()[0])
+    assert 0 < stop_ms < 2000
+    # One speaker for both cases: the talk-over segment, begun at the detector's start with its
+    # pre-roll, holds the whole phrase, as the plain case's does (not just what followed the stop).
+    (recogniser,) = made
+    plain_ms, talk_ms = recogniser.segments
+    assert talk_ms >= plain_ms - 100
