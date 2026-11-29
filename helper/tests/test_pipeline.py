@@ -1,4 +1,5 @@
 import asyncio
+import io
 import os
 import re
 import struct
@@ -434,6 +435,52 @@ async def test_runner_dying_after_ready_makes_the_loop_report_and_return_1():
     lines = [json.loads(line) for line in out]
     assert [m["type"] for m in lines] == ["ready", "error"]
     assert lines[1] == {"type": "error", "code": "internal", "message": "PipelineEnded"}
+
+
+async def test_a_part_that_can_no_longer_work_ends_the_helper_with_exit_1():
+    """A voice (or recogniser, or output) that Pipecat marks unusable must not leave the helper
+    alive but mute or deaf: the pipeline is cancelled, the helper reports `internal` and exits 1,
+    and the app's restart and fallback take over."""
+    import json
+
+    from jarvis_voice_helper import protocol
+    from jarvis_voice_helper.main import configure_logging, run
+    from jarvis_voice_helper.protocol import Hello, Say
+
+    class BrokenTTS(FakeTTS):
+        async def run_tts(self, text, context_id):
+            await self.push_error("voice gone", force_treat_as_permanent=True)
+            yield None
+
+    class OpenReader:
+        def __aiter__(self):
+            return self._gen()
+
+        async def _gen(self):
+            yield protocol.encode(Hello(protocol=2, settings=SETTINGS)) + "\n"
+            yield protocol.encode(Say(turn=1, text="Hello there.")) + "\n"
+            await asyncio.Event().wait()
+
+    def factory(on_speaking, **_hearing):
+        return PipecatSpeaker(
+            on_speaking,
+            tts_factory=lambda _s: BrokenTTS(),
+            sink_factory=lambda _s: CollectingSink(),
+        )
+
+    out: list[str] = []
+    stderr = io.StringIO()
+    configure_logging(stderr)  # as the helper logs: what reaches stderr
+    try:
+        code = await asyncio.wait_for(run(OpenReader(), out.append, factory), 20)
+    finally:
+        logger.remove()
+    assert code == 1
+    lines = [json.loads(line) for line in out]
+    assert lines[0]["type"] == "ready"
+    assert lines[-1] == {"type": "error", "code": "internal", "message": "PipelineEnded"}
+    assert "Hello there" not in "".join(out) + stderr.getvalue()  # no text, anywhere
+    assert "message withheld" in stderr.getvalue()  # Pipecat's error line, its text withheld
 
 
 def test_selftest_require_audio_lib_passes_when_pyaudio_imports(tmp_path, monkeypatch):

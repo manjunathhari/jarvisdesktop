@@ -21,7 +21,7 @@ from pipecat.frames.frames import (
     TTSStoppedFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+from pipecat.pipeline.worker import PipelineParams, PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.workers.runner import WorkerRunner
 
@@ -142,6 +142,10 @@ def build_pipeline(
         enable_turn_tracking=False,
         idle_timeout_secs=None,
         cancel_on_idle_timeout=False,
+        # A voice, recogniser or output that can no longer work ends the pipeline, so the helper
+        # exits (`internal`, code 1) and the app's restart and fallback take over: never alive
+        # but mute or deaf.
+        processor_unusable_policy=ProcessorUnusablePolicy.CANCEL,
     )
     return worker
 
