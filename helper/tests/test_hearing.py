@@ -437,6 +437,15 @@ class TalkRig(Rig):
         await wait_for(lambda: True in self.of("speaking"))
         return time.monotonic()
 
+    async def past_the_tail(self, margin: float = 0.15) -> None:
+        """Wait until George is silent and his tail has been over for `margin`: speech from here
+        always takes rule 4 (the turn at once), never rule 1."""
+        voice = self.speaker._voice
+        await wait_for(lambda: not voice._sounding and voice._stopped_at is not None, timeout=5)
+        await wait_for(lambda: not voice.speaking(), timeout=5)
+        while time.monotonic() < voice._stopped_at + voice._tail + margin:
+            await asyncio.sleep(0.01)
+
     async def next_reply_is_at_full_volume(self, turn: int) -> None:
         """George's next reply is never dipped: every chunk of it is at its full level."""
         await wait_for(lambda: self.of("speaking").count(True) == self.of("speaking").count(False))
@@ -880,11 +889,13 @@ async def test_a_cough_is_never_transcribed_even_if_the_aggregator_lags_behind_t
         await wait_for(lambda: rig.of("user_speaking") == [True, False], timeout=5)
         assert rig.recogniser.segments == [] and rig.recogniser.skipped_segments == 1
         await wait_for(lambda: rig.of("speaking") == [True, False] * 2, timeout=5)
-        await rig.play(tone(500, 4000) + quiet(300))  # real words, George silent by now
+        await rig.past_the_tail()  # real words, George silent and his tail over: rule 4
+        await rig.play(tone(500, 4000) + quiet(300))
         await wait_for(lambda: rig.heard(), timeout=5)
         await asyncio.sleep(0.2)
         assert rig.heard() == ["lights on in the"]  # the cough's words went nowhere
         assert rig.recogniser.segments == [4000]
+        assert rig.speaker._hearing.talk_over.stats["quiet_starts"] == 1  # rule 4, as meant
     finally:
         await rig.speaker.close()
 
@@ -902,11 +913,13 @@ async def test_a_cough_transcribed_past_the_bounded_wait_still_goes_nowhere(monk
         await wait_for(lambda: rig.of("user_speaking") == [True, False], timeout=5)
         assert rig.recogniser.segments == [12000]  # the recogniser won the race
         await wait_for(lambda: rig.of("speaking") == [True, False] * 2, timeout=5)
-        await rig.play(tone(500, 4000) + quiet(300))  # real words, George silent by now
+        await rig.past_the_tail()  # real words, George silent and his tail over: rule 4
+        await rig.play(tone(500, 4000) + quiet(300))
         await wait_for(lambda: rig.heard(), timeout=5)
         await asyncio.sleep(0.2)
         assert rig.heard() == ["lights on in the"]  # "fresh words" (the cough) went nowhere
         assert balanced(rig.of("user_speaking")) and rig.of("interrupted") == []
+        assert rig.speaker._hearing.talk_over.stats["quiet_starts"] == 1  # rule 4, as meant
     finally:
         await rig.speaker.close()
 
@@ -936,6 +949,56 @@ async def test_after_the_apps_stop_the_rule_never_counts_george_as_speaking_what
         await asyncio.sleep(0.2)
         assert rig.of("interrupted") == []  # the app stopped him; the rule interrupted nothing
         assert rig.heard() == ["fresh words"] and balanced(rig.of("user_speaking"))
+        await rig.next_reply_is_at_full_volume(7)
+    finally:
+        await rig.speaker.close()
+
+
+async def test_a_chunk_that_slips_out_after_a_commit_in_the_tail_is_silent():
+    """George is stopped in the tail after a piece (not sounding); the next piece's first chunk
+    reaches the output before the interruption does (the order is forced). The gain is held
+    until the output has taken the interruption, at 0 since nothing was sounding: that chunk
+    is silent, not George at full volume."""
+    from jarvis_voice_helper import talkover
+
+    go = asyncio.Event()  # piece 2 is made only once George is being stopped
+
+    class SecondOnCue(FakeTTS):
+        async def run_tts(self, text, context_id):
+            if self.sentences:
+                await go.wait()
+            async for frame in super().run_tts(text, context_id):
+                yield frame
+
+    tts = SecondOnCue(seconds=0.8)
+    rig = TalkRig(tts=tts)
+    rig.speaker._voice._tail = 4 * talkover.TAIL_MS / 1000  # as in the R17 test
+    interrupted = rig.speaker.on_interrupted
+
+    def on_interrupted(turn):
+        interrupted(turn)
+        go.set()
+
+    rig.speaker.on_interrupted = on_interrupted
+    tts_process = tts.process_frame
+    mark: list[int] = []
+
+    async def late_interruption(frame, direction):
+        if isinstance(frame, InterruptionFrame) and not mark:
+            mark.append(len(rig.sink.chunks))
+            await wait_for(lambda: len(rig.sink.chunks) > mark[0], timeout=5)  # one more chunk
+        await tts_process(frame, direction)
+
+    tts.process_frame = late_interruption
+    await rig.start(settings_with(talk_over=talk_over()))
+    try:
+        await rig.george_starts(6, "First piece.", "Second piece.")
+        await wait_for(lambda: rig.of("speaking") == [True, False], timeout=5)
+        await rig.play(tone(1200, 12000) + quiet(300))
+        await wait_for(lambda: rig.heard(), timeout=5)
+        assert rig.of("interrupted") == [6] and mark
+        slipped = [peak(a) for _, a in rig.sink.chunks[mark[0] :]]
+        assert slipped and set(slipped) == {0}, slipped  # out of the device: nothing
         await rig.next_reply_is_at_full_volume(7)
     finally:
         await rig.speaker.close()
@@ -1328,11 +1391,13 @@ def test_selftest_listen_skips_the_talk_over_case_when_the_plain_case_fails(tmp_
 
 
 def test_selftest_listen_fails_when_george_is_not_stopped(tmp_path, capsys):
-    """George's sentence (0.3 s) ends before the decision: heard, but nothing interrupted."""
+    """George's sentence (0.1 s) ends before the speech: heard, but nothing interrupted."""
     from jarvis_voice_helper import selftest
 
     words = {lv: "The lighthouse keeper climbed the STAIRS." for lv in (3000, 6000, 9000)}
-    voices = iter([FakeTTS(seconds=s, scale=1.0) for s in (1.0, 1.0, 0.3)])
+    # George speaks 0.1 s: the phrase (fed 0.3 s after his start) is detected at about 0.556 s,
+    # about 206 ms after his tail (0.35 s), so it always takes rule 4.
+    voices = iter([FakeTTS(seconds=s, scale=1.0) for s in (1.0, 1.0, 0.1)])
     code = selftest.run_listen(
         "m",
         "v",
