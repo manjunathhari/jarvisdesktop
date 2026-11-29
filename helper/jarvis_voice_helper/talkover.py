@@ -176,8 +176,8 @@ class ConfirmedSpeechStart(BaseUserTurnStartStrategy):
     2. if the speech is still going `barge_in_after_ms` later (of microphone sound, which is
        time as the microphone delivers it): fade George out over
        `stop_fade_ms`, stop him (`barge_in`: the path `stop` takes, then `interrupted {turn}`,
-       sent even if he has gone quiet meanwhile), and start the turn. The recogniser's segment began at the detector's start, with its
-       pre-roll, so the first word is in the turn;
+       sent even if he has gone quiet meanwhile), and start the turn. The recogniser's segment
+       began at the detector's start, with its pre-roll, so the first word is in the turn;
     3. if it ends first: recover (`resume_if_false_alarm`), no turn, `user_speaking off`.
 
     "Still going" is what the detector hears at that moment: if it is in a run of silence then
