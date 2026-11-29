@@ -51,7 +51,7 @@ pub struct TalkOverSettings {
 }
 
 /// App to helper.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToHelper {
     Hello {
@@ -102,6 +102,28 @@ pub enum FromHelper {
         code: String,
         message: String,
     },
+}
+
+// By hand, not derived: a derived `Debug` would print what JARVIS is about to say if anyone
+// logged a `ToHelper`. `Say` shows only its length; the others print as the derive would.
+impl std::fmt::Debug for ToHelper {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Hello { protocol, settings } => f
+                .debug_struct("Hello")
+                .field("protocol", protocol)
+                .field("settings", settings)
+                .finish(),
+            Self::Say { turn, text } => f
+                .debug_struct("Say")
+                .field("turn", turn)
+                .field("chars", &text.chars().count())
+                .finish(),
+            Self::Stop => f.write_str("Stop"),
+            Self::Listen { on } => f.debug_struct("Listen").field("on", on).finish(),
+            Self::Shutdown => f.write_str("Shutdown"),
+        }
+    }
 }
 
 // By hand, not derived: a derived `Debug` would print what the user said if anyone logged a
@@ -277,6 +299,49 @@ mod tests {
         assert!(shown.contains("chars: 22"), "{shown}");
         let pretty = format!("{:#?}", FromHelper::Heard { text: text.into() });
         assert!(!pretty.contains("pod bay"), "{pretty}");
+    }
+
+    #[test]
+    fn the_debug_form_of_say_hides_the_reply() {
+        let say = ToHelper::Say {
+            turn: 3,
+            text: "Your appointment is at four".into(),
+        };
+        assert_eq!(format!("{say:?}"), "Say { turn: 3, chars: 27 }");
+        assert!(!format!("{say:#?}").contains("appointment"));
+        assert_eq!(format!("{:?}", ToHelper::Stop), "Stop");
+        assert_eq!(format!("{:?}", ToHelper::Shutdown), "Shutdown");
+        assert_eq!(
+            format!("{:?}", ToHelper::Listen { on: true }),
+            "Listen { on: true }"
+        );
+        let hello = ToHelper::Hello {
+            protocol: 2,
+            settings: HelperSettings {
+                voice: "bm_george".into(),
+                tts_speed: 1.0,
+                model_path: "m".into(),
+                voices_path: "v".into(),
+                output_device: None,
+                first_chunk_max_words: 12,
+                listen: None,
+                talk_over: TalkOverSettings {
+                    enabled: true,
+                    duck_on_speech: true,
+                    duck_volume: 0.3,
+                    duck_fade_ms: 80,
+                    barge_in_after_ms: 300,
+                    stop_fade_ms: 60,
+                    resume_if_false_alarm: true,
+                    resume_fade_ms: 250,
+                },
+            },
+        };
+        let shown = format!("{hello:?}");
+        assert!(
+            shown.starts_with("Hello { protocol: 2, settings: HelperSettings {"),
+            "{shown}"
+        );
     }
 
     #[test]
