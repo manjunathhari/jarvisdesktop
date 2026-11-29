@@ -15,6 +15,9 @@
 //! that turn. `--hold-speaking` answers each `say` with `speaking` on only, and each `stop` with
 //! `speaking` off for that turn. Every `listen` line it reads is reported on stderr as
 //! `fake-helper got listen on` / `fake-helper got listen off`, so tests can see it arrive.
+//! `--no-mic` is a helper that cannot open its microphone: it answers `hello` with `error`
+//! `no_input_device`, then `ready` with `"listens":false` (whatever `--listens` says), and then
+//! behaves as usual, as the real helper does.
 
 use std::io::{BufRead, Write};
 
@@ -67,7 +70,8 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let never_ready = args.iter().any(|a| a == "--never-ready");
     let die = args.iter().any(|a| a == "--die-while-speaking");
-    let listens = args.iter().any(|a| a == "--listens");
+    let no_mic = args.iter().any(|a| a == "--no-mic");
+    let listens = args.iter().any(|a| a == "--listens") && !no_mic;
     let interrupt = args.iter().any(|a| a == "--interrupt-on-say");
     let interrupt_previous = args.iter().any(|a| a == "--interrupt-previous");
     let hold = args.iter().any(|a| a == "--hold-speaking");
@@ -88,7 +92,14 @@ fn main() {
         if line.starts_with(r#"{"type":"hello""#) && line.contains(r#""protocol":2"#) {
             if !never_ready {
                 let voice = str_field(&line, "voice").unwrap_or("");
-                let listens_field = if listens { r#","listens":true"# } else { "" };
+                let listens_field = match (listens, no_mic) {
+                    (true, _) => r#","listens":true"#,
+                    (false, true) => r#","listens":false"#,
+                    (false, false) => "",
+                };
+                if no_mic {
+                    out(r#"{"type":"error","code":"no_input_device","message":"no microphone"}"#);
+                }
                 out(&format!(
                     r#"{{"type":"ready","protocol":2,"helper_version":"fake","voice":"{voice}"{listens_field}}}"#
                 ));

@@ -10,6 +10,7 @@ use std::time::Duration;
 use jarvis_core::coordinator::Mode;
 use jarvis_core::Speaks;
 use jarvis_helper::hearing::Update;
+use jarvis_helper::link::is_fatal_before_ready;
 use jarvis_helper::{spawn, HearingRouter, HelperSettings, HelperVoice, LinkEvent, Running};
 use jarvis_helper::{ListenSettings, TalkOverSettings};
 
@@ -95,6 +96,8 @@ struct Rig {
     core: Receiver<Core>,
     /// `Ready`'s `listens` (what the app's `wait_ready` sees).
     ready: Receiver<bool>,
+    /// Every `Error` and `Ready`, in the order the bridge delivered them.
+    startup: Receiver<LinkEvent>,
     /// The update the reader applied on `Closed`.
     closed: Receiver<Update>,
     stderr: Receiver<String>,
@@ -117,10 +120,11 @@ fn start(args: &[&str], id: u64) -> Rig {
     app.apply(u);
     let app: Shared = Arc::new(Mutex::new(app));
     let (ready_tx, ready) = mpsc::channel();
+    let (startup_tx, startup) = mpsc::channel();
     let (closed_tx, closed) = mpsc::channel();
     let (err_tx, stderr) = mpsc::channel();
     let shared = app.clone();
-    let on_event = Box::new(move |ev: LinkEvent| match ev {
+    let route = move |ev: LinkEvent| match ev {
         LinkEvent::Ready { listens, .. } => drop(ready_tx.send(listens)),
         LinkEvent::Interrupted(_) | LinkEvent::StaleInterrupted(_) => {
             let current = matches!(ev, LinkEvent::Interrupted(_));
@@ -143,6 +147,12 @@ fn start(args: &[&str], id: u64) -> Rig {
             let _ = closed_tx.send(u);
         }
         LinkEvent::Speaking(_) | LinkEvent::UserSpeaking(_) | LinkEvent::Error { .. } => {}
+    };
+    let on_event = Box::new(move |ev: LinkEvent| {
+        if matches!(ev, LinkEvent::Ready { .. } | LinkEvent::Error { .. }) {
+            let _ = startup_tx.send(ev.clone());
+        }
+        route(ev)
     });
     let running = spawn(
         Path::new(FAKE),
@@ -156,6 +166,7 @@ fn start(args: &[&str], id: u64) -> Rig {
         app,
         core,
         ready,
+        startup,
         closed,
         stderr,
         running: Some(running),
@@ -420,5 +431,42 @@ fn a_heard_after_the_app_stopped_george_mid_word_may_not_decide() {
             may_decide: true
         }
     );
+    rig.quiet();
+}
+
+#[test]
+fn a_helper_that_cannot_open_its_microphone_is_kept_and_still_speaks() {
+    let rig = start(&["--listens", "--no-mic", "--hold-speaking"], 1);
+    // What the app's `wait_ready` sees: the error first, which is not fatal, then `ready`.
+    match rig.startup.recv_timeout(WAIT).expect("the error first") {
+        LinkEvent::Error { code, .. } => {
+            assert_eq!(code, "no_input_device");
+            assert!(!is_fatal_before_ready(&code));
+        }
+        other => panic!("expected the error first, got {other:?}"),
+    }
+    assert_eq!(
+        rig.startup.recv_timeout(WAIT).expect("then ready"),
+        LinkEvent::Ready {
+            helper_version: "fake".into(),
+            listens: false
+        }
+    );
+    rig.hand_over(1);
+    // It is the voice: it takes `say`.
+    let voice = rig.running.as_ref().unwrap().voice.clone();
+    assert!(!voice.listens());
+    voice.speak("Good evening.");
+    let deadline = std::time::Instant::now() + WAIT;
+    while !voice.is_speaking() {
+        assert!(std::time::Instant::now() < deadline, "speaking in time");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    voice.stop();
+    // The ears keep the hearing: the wake word now, the command after a wake.
+    assert!(rig.app.lock().unwrap().ears_wake);
+    let u = rig.mode(Mode::Listening);
+    assert_eq!(u.helper_listen, None, "no `listen` line for it");
+    assert!(rig.ears_command());
     rig.quiet();
 }

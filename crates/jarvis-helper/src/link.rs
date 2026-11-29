@@ -72,6 +72,17 @@ impl std::fmt::Debug for LinkEvent {
 /// messages are dropped. `stop` and `shutdown` are always queued.
 const MAX_QUEUED_SAY: usize = 256;
 
+/// The `error` code of a helper that cannot open its microphone. It sends it before `ready`,
+/// then `ready` with `listens: false`, and still speaks.
+pub const NO_INPUT_DEVICE: &str = "no_input_device";
+
+/// Whether an `error` that comes before `ready` means the helper will not become ready (the
+/// app then ends it and falls back). True for every code but `no_input_device`: that helper
+/// still speaks, the app's ears keep the hearing, and its `ready` follows.
+pub fn is_fatal_before_ready(code: &str) -> bool {
+    code != NO_INPUT_DEVICE
+}
+
 /// The link to the helper. Callers never touch the pipe: `send` only queues a message for the
 /// writer thread, which is the only thing that can block on a wedged helper.
 pub struct HelperLink {
@@ -1065,5 +1076,22 @@ mod tests {
         let voice = HelperVoice::new(link);
         voice.speak("hello");
         voice.stop();
+    }
+
+    #[test]
+    fn only_a_missing_microphone_before_ready_is_not_fatal() {
+        assert!(!is_fatal_before_ready("no_input_device"));
+        assert!(!is_fatal_before_ready(NO_INPUT_DEVICE));
+        for code in [
+            "bad_hello",
+            "model_missing",
+            "whisper_missing",
+            "no_output_device",
+            "internal",
+            "",
+            "No_Input_Device",
+        ] {
+            assert!(is_fatal_before_ready(code), "{code}");
+        }
     }
 }
