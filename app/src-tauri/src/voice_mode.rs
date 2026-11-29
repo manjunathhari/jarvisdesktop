@@ -16,18 +16,16 @@ use jarvis_helper::install::{self, HelperFiles};
 use jarvis_helper::process::{self, Running};
 use jarvis_helper::supervisor::{Status, StatusFn, Supervisor, VoiceOps, VoiceSlot};
 use jarvis_helper::voice_config::{VoiceConfig, VoiceEngine};
-use jarvis_helper::{HelperSettings, LinkEvent, TalkOverSettings};
+use jarvis_helper::LinkEvent;
 use jarvis_voice::model::HttpDownload;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::mpsc;
 
 use crate::server_mode::TurnClock;
-use crate::VoiceStatus;
+use crate::{HearingHub, VoiceStatus};
 
 /// How long a started helper has to say `ready`.
 const READY_WAIT: Duration = Duration::from_secs(60);
-/// The helper's Kokoro voice: George.
-const HELPER_VOICE: &str = "bm_george";
 
 /// Build the supervisor for `setup`, without starting it: the caller awaits
 /// `supervisor.start(engine)` with the engine returned here.
@@ -36,17 +34,22 @@ pub fn start(
     slot: VoiceSlot,
     data_dir: &Path,
     clock: TurnClock,
+    hearing: Arc<HearingHub>,
 ) -> (Arc<Supervisor>, VoiceEngine) {
     let (config, warnings) = VoiceConfig::load(data_dir);
     for w in &warnings {
         tracing::warn!("{w}");
     }
+    // Talk-over applies only while a helper that listens is the voice (the router's rule).
+    let talk_over = config.mic_open_while_speaking;
+    hearing.change(|s| s.router.set_talk_over(talk_over));
     let shared = Arc::new(Shared {
         next: AtomicU64::new(0),
         current: AtomicU64::new(0),
         running: Mutex::new(None),
         supervisor: OnceLock::new(),
         clock,
+        hearing,
     });
     let ops = Arc::new(AppVoiceOps {
         shared: shared.clone(),
@@ -84,6 +87,8 @@ struct Shared {
     /// Set right after the supervisor is made. Weak: the supervisor owns the ops.
     supervisor: OnceLock<Weak<Supervisor>>,
     clock: TurnClock,
+    /// Who hears: told when a helper becomes the voice and when it stops being it.
+    hearing: Arc<HearingHub>,
 }
 
 impl Shared {
@@ -99,7 +104,8 @@ impl Shared {
             self.current.store(id, Ordering::SeqCst);
             running.take()
         };
-        if let Some((_, old)) = old {
+        if let Some((old_id, old)) = old {
+            self.hearing.helper_gone(old_id);
             end_in_background(old);
         }
         id
@@ -112,7 +118,8 @@ impl Shared {
             self.current.store(0, Ordering::SeqCst);
             running.take()
         };
-        if let Some((_, old)) = old {
+        if let Some((old_id, old)) = old {
+            self.hearing.helper_gone(old_id);
             end_in_background(old);
         }
     }
@@ -133,7 +140,9 @@ enum Phase {
     HandedOver,
 }
 
-/// The callback for the helper of generation `id`. Runs on the link's reader thread.
+/// The callback for the helper of generation `id`. Runs on the link's reader thread, so the
+/// helper's `interrupted` and the `heard` after it reach the coordinator's one channel in the
+/// order the helper wrote them.
 fn on_event(
     shared: Arc<Shared>,
     id: u64,
@@ -146,12 +155,19 @@ fn on_event(
         }
         match ev {
             LinkEvent::Speaking(true) if shared.is_current(id) => shared.clock.sound(),
-            LinkEvent::Closed => helper_closed(&shared, id),
+            LinkEvent::Interrupted(_) if shared.is_current(id) => shared.hearing.interrupted(id),
+            LinkEvent::Heard(text) if shared.is_current(id) => shared.hearing.heard(id, text),
+            LinkEvent::Closed => {
+                // The ears take the command listening back at once, before any restart.
+                shared.hearing.helper_gone(id);
+                helper_closed(&shared, id);
+            }
             LinkEvent::Error { code, message } => {
                 tracing::warn!(code = %code, "the voice helper reported an error");
                 tracing::debug!(detail = %message, "the voice helper's error");
             }
-            // The app does not listen through the helper yet (the next task wires these up).
+            // `Ready` went to `start_helper`; `UserSpeaking` is not used in this slice; a stale
+            // helper's `heard` and `interrupted` are dropped.
             LinkEvent::Speaking(_)
             | LinkEvent::Ready { .. }
             | LinkEvent::UserSpeaking(_)
@@ -211,27 +227,8 @@ impl AppVoiceOps {
     /// Spawn the installed helper and wait for `ready`; a helper that fails is ended.
     async fn launch(&self, files: &HelperFiles, args: &[&str]) -> Result<Arc<dyn Speaks>, String> {
         let id = self.shared.new_generation();
-        let settings = HelperSettings {
-            voice: HELPER_VOICE.into(),
-            tts_speed: self.config.tts_speed,
-            model_path: files.model.to_string_lossy().into_owned(),
-            voices_path: files.voices.to_string_lossy().into_owned(),
-            output_device: None,
-            first_chunk_max_words: self.config.first_chunk_max_words,
-            // Task 8 maps the real listening and talk-over settings; until then the helper
-            // neither listens nor talks over.
-            listen: None,
-            talk_over: TalkOverSettings {
-                enabled: false,
-                duck_on_speech: self.config.duck_on_speech,
-                duck_volume: self.config.duck_volume,
-                duck_fade_ms: self.config.duck_fade_ms,
-                barge_in_after_ms: self.config.barge_in_after_ms,
-                stop_fade_ms: self.config.stop_fade_ms,
-                resume_if_false_alarm: self.config.resume_if_false_alarm,
-                resume_fade_ms: self.config.resume_fade_ms,
-            },
-        };
+        // Without the Whisper files `listen` is `None`: the helper speaks and does not listen.
+        let settings = self.config.helper_settings(files);
         let (tx, mut rx) = mpsc::unbounded_channel();
         let phase = Arc::new(Mutex::new(Phase::Starting(tx)));
         let started = Instant::now();
@@ -282,8 +279,12 @@ impl AppVoiceOps {
             end_in_background(running);
             return Err("the voice helper exited before it was ready".into());
         }
+        let helper_voice = running.voice.clone();
         let voice: Arc<dyn Speaks> = running.voice.clone();
         *kept = Some((id, running));
+        // Still under the lock, so a stop can't come between: a helper that listens takes the
+        // command listening over from the ears (and is told `listen on` if JARVIS wants it).
+        self.shared.hearing.helper_ready(id, helper_voice);
         tracing::info!(helper_version = version, "the voice helper is ready");
         Ok(voice)
     }
