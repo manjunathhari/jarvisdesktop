@@ -849,10 +849,13 @@ mod tests {
 
     #[test]
     fn stopping_changes_nothing_without_a_current_listening_helper() {
-        // no helper
+        // no helper: nothing is held back, before the helper is ready or after
         let mut r = ears_only(true);
         r.set_mode(Mode::Listening);
+        let before = r.clone();
         r.stopped_while_speaking(1);
+        assert!(!r.after_interruption);
+        assert_eq!(format!("{r:?}"), format!("{before:?}"));
         r.helper_ready(1, true);
         assert_eq!(r.heard(1), Some(true));
         // a helper that does not listen (its heard never gets through; the flag stays clear
