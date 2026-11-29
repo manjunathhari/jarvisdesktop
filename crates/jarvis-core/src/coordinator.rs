@@ -87,6 +87,11 @@ pub enum Event {
     /// George said this outside the coordinator (an announcement, an approval answer). Kept
     /// only so that its echo is recognised; nothing else changes.
     SpokeLocally(String),
+    /// Whether talk-over is on (`Coordinator::set_talk_over`): the app sends `true` while a
+    /// voice helper that listens is the voice and `mic_open_while_speaking` is set, `false`
+    /// when that stops. Nothing else changes: no effect, mode, timer or turn, and the own-voice
+    /// check stays as it was.
+    TalkOver(bool),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -454,6 +459,7 @@ impl Coordinator {
             // Only remembered, so its echo is recognised: no effect, and no mode, timer, turn,
             // reset or disarm (R24).
             Event::SpokeLocally(text) => self.remember_spoken(&text),
+            Event::TalkOver(on) => self.set_talk_over(on),
             Event::Interrupted => {
                 // Always: the voice helper moves on to its next turn on this stop.
                 self.own_voice_armed = true;
@@ -1972,5 +1978,82 @@ mod tests {
             assert_eq!(dropped(&fx), 0, "{request}");
             assert_eq!(think_turn(&fx), Some(2), "{request}");
         }
+    }
+
+    #[test]
+    fn talk_over_event_turns_talk_over_on_and_off() {
+        let mut c = mid_reply();
+        assert!(c.step(Event::TalkOver(true)).is_empty());
+        let fx = c.step(Event::Utterance("what time is it in Lisbon".into()));
+        assert_eq!(
+            think_turn(&fx),
+            Some(2),
+            "on: the utterance became the request"
+        );
+        let mut c = mid_reply();
+        c.step(Event::TalkOver(true));
+        assert!(c.step(Event::TalkOver(false)).is_empty());
+        assert!(c
+            .step(Event::Utterance("what time is it in Lisbon".into()))
+            .is_empty());
+        assert_eq!(
+            spoken(&c.step(Event::BrainSpeech {
+                turn: 1,
+                text: "The end.".into()
+            })),
+            vec!["The end."],
+            "off: ignored while thinking, turn 1 goes on"
+        );
+    }
+
+    #[test]
+    fn talk_over_event_changes_nothing_else() {
+        let line = Event::TalkOver;
+        for on in [true, false] {
+            // Idle and listening: no effect, no mode change.
+            let mut c = Coordinator::new("Manj");
+            assert!(c.step(line(on)).is_empty());
+            assert_eq!(c.mode(), Mode::Idle);
+            c.step(Event::Wake { hour: 9 });
+            assert!(c.step(line(on)).is_empty());
+            assert_eq!(c.mode(), Mode::Listening);
+            // Thinking: the turn stays current.
+            let mut c = mid_reply();
+            assert!(c.step(line(on)).is_empty());
+            assert_eq!(c.mode(), Mode::Thinking);
+            assert_eq!(
+                spoken(&c.step(Event::BrainSpeech {
+                    turn: 1,
+                    text: "More.".into()
+                })),
+                vec!["More."]
+            );
+            // Follow-up: the timer is not replaced.
+            let (mut c, id) = finished_turn();
+            assert!(c.step(line(on)).is_empty());
+            assert_eq!(c.mode(), Mode::FollowUp);
+            c.step(Event::Timeout {
+                timer: Timer::FollowUp,
+                id,
+            });
+            assert_eq!(c.mode(), Mode::Idle, "the follow-up timer was not replaced");
+            // Mic off stays off.
+            let mut c = Coordinator::new("Manj");
+            c.step(Event::Utterance("stop listening".into()));
+            assert!(c.step(line(on)).is_empty());
+            assert_eq!(c.mode(), Mode::MicOff);
+        }
+    }
+
+    #[test]
+    fn talk_over_event_does_not_disarm_the_own_voice_check() {
+        let (mut c, _) = finished_turn();
+        c.step(Event::SpokeLocally("Moved to the Recycle Bin.".into()));
+        c.step(Event::Interrupted);
+        c.step(Event::TalkOver(true));
+        c.step(Event::TalkOver(false));
+        let fx = c.step(Event::Utterance("moved to the recycle bin".into()));
+        assert!(think_of(&fx).is_none(), "{fx:?}");
+        assert_eq!(dropped(&fx), 1, "still armed after TalkOver");
     }
 }
