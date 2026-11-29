@@ -17,6 +17,22 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Refuse the placeholder helper hash
+        # The voice helper's SHA-256 is pinned in install.rs before a release. An installer built
+        # with the all-zero placeholder would never install the helper (built-in voice only).
+        run: |
+          $src = Get-Content -Raw crates/jarvis-helper/src/install.rs
+          if ($src -match 'pub const HELPER_SHA256: &str = "([0-9a-f]{64})";') {
+            $hash = $Matches[1]
+          } else {
+            Write-Output "::error::HELPER_SHA256 was not found in crates/jarvis-helper/src/install.rs"
+            exit 1
+          }
+          if ($hash -eq ('0' * 64)) {
+            Write-Output "::error::HELPER_SHA256 in crates/jarvis-helper/src/install.rs is the all-zero placeholder: pin the published helper's hash before building the installer"
+            exit 1
+          }
+          Write-Output "HELPER_SHA256 is pinned: $hash"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
