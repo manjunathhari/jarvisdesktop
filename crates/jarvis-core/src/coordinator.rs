@@ -1677,7 +1677,14 @@ mod tests {
         c.step(Event::Wake { hour: 20 });
         c.step(Event::Interrupted);
         c.step(Event::Tap { hour: 20 });
-        let fx = c.step(Event::Utterance("good evening manj how can i help".into()));
+        // The tap no longer greets (once per run), so George's words come from a line he
+        // speaks afterwards: only the tap's disarm stops the echo check from dropping it.
+        c.step(Event::SpokeLocally(
+            "the lighthouse keeper fed the cat at dusk".into(),
+        ));
+        let fx = c.step(Event::Utterance(
+            "the lighthouse keeper fed the cat at dusk".into(),
+        ));
         assert_eq!(dropped(&fx), 0);
         assert!(think_of(&fx).is_some());
 

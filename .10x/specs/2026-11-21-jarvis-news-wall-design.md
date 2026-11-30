@@ -96,7 +96,7 @@ Adding Gmail later means adding one module that follows this contract. Nothing e
 ## 4. Flow: from tap to news wall
 
 1. **Waiting.** A black screen with a small, softly glowing orb. The microphone is analysed on the PC only for the wake word; nothing is recorded, saved or sent.
-2. **Waking.** A tap or "Hey Jarvis" makes the orb brighten with a short chime, and JARVIS says, e.g., *"Good morning, Manj. How can I help?"* The greeting is built locally from the time of day, so it is instant.
+2. **Waking.** A tap or "Hey Jarvis" makes the orb brighten with a short chime, and JARVIS says, e.g., *"Good morning, Manj. How can I help?"* The greeting is built locally from the time of day, so it is instant. *(Changed 30 Nov 2026 at Manj's request: only the first wake after JARVIS starts greets; later wakes go straight to listening.)*
 3. **Listening.** JARVIS records until the user pauses, then shows what it heard as a faint caption at the bottom.
 4. **Understanding.** whisper.cpp turns the speech into text, and the text plus a description of what is on screen goes to the Brain.
 5. **Doing.** The Brain picks an action. The news module serves headlines from a cache refreshed in the background every few minutes, so it does not fetch while the user waits. The live-tv module looks up the chosen channel's YouTube live stream.
