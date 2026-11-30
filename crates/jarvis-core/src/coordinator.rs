@@ -290,6 +290,9 @@ pub struct Coordinator {
     /// Cleared by that utterance, a wake, a tap, a typed line or a timeout to `Idle`.
     own_voice_armed: bool,
     talk_over: bool,
+    /// Set by the first wake or tap: George greets once per run (one `Coordinator` per run),
+    /// and later wakes go straight to listening without a word.
+    greeted: bool,
 }
 
 impl Coordinator {
@@ -308,6 +311,7 @@ impl Coordinator {
             last_spoken: String::new(),
             own_voice_armed: false,
             talk_over: false,
+            greeted: false,
         }
     }
 
@@ -491,7 +495,10 @@ impl Coordinator {
         self.retried = false;
         self.own_voice_armed = false;
         self.last_spoken.clear();
-        self.speak(greeting(hour, &self.user_name), fx);
+        if !self.greeted {
+            self.greeted = true;
+            self.speak(greeting(hour, &self.user_name), fx);
+        }
         self.set_mode(Mode::Listening, fx);
         self.start_timer(Timer::Listen, LISTEN_TIMEOUT, fx);
     }
@@ -812,6 +819,45 @@ mod tests {
         assert!(fx.contains(&Effect::Status(Mode::Listening)));
         assert!(timer_of(&fx, Timer::Listen).is_some());
         assert_eq!(c.mode(), Mode::Listening);
+    }
+
+    #[test]
+    fn only_the_first_wake_of_a_run_greets() {
+        let mut c = Coordinator::new("Manj");
+        let id = timer_of(&c.step(Event::Wake { hour: 9 }), Timer::Listen).unwrap();
+        c.step(Event::Timeout {
+            timer: Timer::Listen,
+            id,
+        });
+        assert_eq!(c.mode(), Mode::Idle);
+        let fx = c.step(Event::Wake { hour: 14 });
+        assert!(spoken(&fx).is_empty(), "no second greeting in the same run");
+        assert!(fx.contains(&Effect::Status(Mode::Listening)));
+        assert!(timer_of(&fx, Timer::Listen).is_some());
+        assert_eq!(c.mode(), Mode::Listening);
+    }
+
+    #[test]
+    fn a_tap_counts_as_the_first_wake_too() {
+        let mut c = Coordinator::new("Manj");
+        let fx = c.step(Event::Tap { hour: 20 });
+        assert_eq!(spoken(&fx), vec!["Good evening, Manj. How can I help?"]);
+        let id = timer_of(&fx, Timer::Listen).unwrap();
+        c.step(Event::Timeout {
+            timer: Timer::Listen,
+            id,
+        });
+        assert!(spoken(&c.step(Event::Wake { hour: 20 })).is_empty());
+        assert!(spoken(&c.step(Event::Tap { hour: 20 })).is_empty());
+    }
+
+    #[test]
+    fn a_fresh_coordinator_greets_again() {
+        let mut first = Coordinator::new("Manj");
+        first.step(Event::Wake { hour: 9 });
+        let mut next_run = Coordinator::new("Manj");
+        let fx = next_run.step(Event::Wake { hour: 9 });
+        assert_eq!(spoken(&fx), vec!["Good morning, Manj. How can I help?"]);
     }
 
     #[test]
