@@ -573,7 +573,10 @@ def _tool(
     elif kind == "settings.humour":
         _set_humour(c, turn, stream, call)
     elif decision.tier is Tier.REVERSIBLE:
-        _remember(c, turn, stream, call)
+        if kind == "memory.write":
+            _remember(c, turn, stream, call)
+        else:  # a REVERSIBLE kind with no handler here is refused, never stored as a memory
+            _refuse(c, turn, stream, told, "unknown_action", kind, REFUSED_TEXT)
     elif kind in _BOARD_KINDS:
         _board(c, turn, stream, kind, call, told)
     else:

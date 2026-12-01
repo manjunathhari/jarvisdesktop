@@ -269,7 +269,7 @@ def test_a_later_setting_replaces_the_earlier_one(
         "SELECT humour, updated_at FROM conv.person_settings WHERE person_id = %s", (person,)
     ).fetchall()
     assert first is not None and len(rows) == 1
-    assert rows[0][0] == 40 and rows[0][1] >= first[0]
+    assert rows[0][0] == 40 and rows[0][1] > first[0]
 
 
 def test_one_persons_setting_is_not_anothers(
