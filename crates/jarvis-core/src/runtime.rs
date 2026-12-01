@@ -342,10 +342,7 @@ mod tests {
 
         let screen = ui.last_screen().expect("screen update");
         assert_eq!(screen.panels.len(), 1);
-        assert_eq!(
-            ui.spoken(),
-            vec!["Good morning, Manj. How can I help?", "Here's the latest."]
-        );
+        assert_eq!(ui.spoken(), vec!["Hello, sir.", "Here's the latest."]);
         assert_eq!(ui.last_status(), Some(Mode::FollowUp));
     }
 
@@ -689,11 +686,11 @@ mod tests {
         let (h, ui) = start(None);
         h.send(Event::Wake { hour: 20 });
         h.send(Event::Interrupted);
-        h.send(Event::Utterance("good evening manj how can i help".into()));
+        h.send(Event::Utterance("hello sir".into()));
         settle().await;
         let events = ui.0.lock().unwrap().clone();
         assert!(events.contains(&UiEvent::OwnVoiceDropped), "{events:?}");
         assert!(!events.iter().any(|e| matches!(e, UiEvent::Heard(_))));
-        assert_eq!(ui.spoken(), vec!["Good evening, Manj. How can I help?"]);
+        assert_eq!(ui.spoken(), vec!["Hello, sir."]);
     }
 }

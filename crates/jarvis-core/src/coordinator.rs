@@ -37,7 +37,8 @@ pub enum Timer {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
-    /// "Hey Jarvis" heard. `hour` is local time 0–23, for the greeting.
+    /// "Hey Jarvis" heard. `hour` is local time 0–23; the greeting no longer depends on it
+    /// ([`GREETING`]), and it is kept so the app's events keep their shape.
     Wake {
         hour: u32,
     },
@@ -180,14 +181,8 @@ pub fn local_command(text: &str) -> Option<LocalCommand> {
     }
 }
 
-pub fn greeting(hour: u32, name: &str) -> String {
-    let part = match hour {
-        5..=11 => "morning",
-        12..=16 => "afternoon",
-        _ => "evening",
-    };
-    format!("Good {part}, {name}. How can I help?")
-}
+/// What George says on the first wake of a run, at any hour (Manj's choice, 1 Dec 2026).
+pub const GREETING: &str = "Hello, sir.";
 
 /// The words of `text` for [`is_own_voice`]: lower-cased; apostrophes (`'` and `’`) deleted, so
 /// "it's" is the word "its"; every other character that is not a letter or a digit (any
@@ -332,17 +327,17 @@ impl Coordinator {
     pub fn step(&mut self, event: Event) -> Vec<Effect> {
         let mut fx = Vec::new();
         match event {
-            Event::Wake { hour } => {
+            Event::Wake { .. } => {
                 if matches!(self.mode, Mode::Idle | Mode::FollowUp) {
-                    self.wake(hour, &mut fx);
+                    self.wake(&mut fx);
                 }
             }
-            Event::Tap { hour } => {
+            Event::Tap { .. } => {
                 if self.mode == Mode::MicOff {
                     fx.push(Effect::Mic(true));
                 }
                 if self.mode != Mode::Thinking {
-                    self.wake(hour, &mut fx);
+                    self.wake(&mut fx);
                 }
             }
             Event::Utterance(text) => self.on_spoken(text, &mut fx),
@@ -491,13 +486,13 @@ impl Coordinator {
         fx
     }
 
-    fn wake(&mut self, hour: u32, fx: &mut Vec<Effect>) {
+    fn wake(&mut self, fx: &mut Vec<Effect>) {
         self.retried = false;
         self.own_voice_armed = false;
         self.last_spoken.clear();
         if !self.greeted {
             self.greeted = true;
-            self.speak(greeting(hour, &self.user_name), fx);
+            self.speak(GREETING.to_string(), fx);
         }
         self.set_mode(Mode::Listening, fx);
         self.start_timer(Timer::Listen, LISTEN_TIMEOUT, fx);
@@ -719,14 +714,12 @@ mod tests {
     // ── greeting & local commands ────────────────────────────────
 
     #[test]
-    fn greeting_depends_on_time_of_day() {
-        assert_eq!(greeting(8, "Manj"), "Good morning, Manj. How can I help?");
-        assert_eq!(
-            greeting(14, "Manj"),
-            "Good afternoon, Manj. How can I help?"
-        );
-        assert_eq!(greeting(20, "Manj"), "Good evening, Manj. How can I help?");
-        assert_eq!(greeting(2, "Manj"), "Good evening, Manj. How can I help?");
+    fn the_greeting_is_hello_sir_at_any_hour() {
+        assert_eq!(GREETING, "Hello, sir.");
+        for hour in [2, 8, 14, 20] {
+            let mut c = Coordinator::new("Manj");
+            assert_eq!(spoken(&c.step(Event::Wake { hour })), vec!["Hello, sir."]);
+        }
     }
 
     // ── video that won't play ────────────────────────────────────
@@ -815,7 +808,7 @@ mod tests {
     fn wake_from_idle_greets_and_listens() {
         let mut c = Coordinator::new("Manj");
         let fx = c.step(Event::Wake { hour: 9 });
-        assert_eq!(spoken(&fx), vec!["Good morning, Manj. How can I help?"]);
+        assert_eq!(spoken(&fx), vec!["Hello, sir."]);
         assert!(fx.contains(&Effect::Status(Mode::Listening)));
         assert!(timer_of(&fx, Timer::Listen).is_some());
         assert_eq!(c.mode(), Mode::Listening);
@@ -841,7 +834,7 @@ mod tests {
     fn a_tap_counts_as_the_first_wake_too() {
         let mut c = Coordinator::new("Manj");
         let fx = c.step(Event::Tap { hour: 20 });
-        assert_eq!(spoken(&fx), vec!["Good evening, Manj. How can I help?"]);
+        assert_eq!(spoken(&fx), vec!["Hello, sir."]);
         let id = timer_of(&fx, Timer::Listen).unwrap();
         c.step(Event::Timeout {
             timer: Timer::Listen,
@@ -857,7 +850,7 @@ mod tests {
         first.step(Event::Wake { hour: 9 });
         let mut next_run = Coordinator::new("Manj");
         let fx = next_run.step(Event::Wake { hour: 9 });
-        assert_eq!(spoken(&fx), vec!["Good morning, Manj. How can I help?"]);
+        assert_eq!(spoken(&fx), vec!["Hello, sir."]);
     }
 
     #[test]
@@ -1585,7 +1578,7 @@ mod tests {
         let mut c = Coordinator::new("Manj");
         c.step(Event::Wake { hour: 20 });
         c.step(Event::Interrupted);
-        let fx = c.step(Event::Utterance("good evening manj how can i help".into()));
+        let fx = c.step(Event::Utterance("hello sir".into()));
         assert!(think_of(&fx).is_none());
         assert_eq!(dropped(&fx), 1);
         assert_eq!(c.mode(), Mode::FollowUp);
