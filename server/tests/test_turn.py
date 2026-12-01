@@ -310,12 +310,12 @@ def test_turn_streams_and_stores_reply(
     assert req.max_tokens == turn.TURN_MAX_TOKENS
     assert req.utterance == "What is on today?" and req.screen_summary == "Calendar open"
     names = {t.name for t in req.tools}
-    assert {"show_news", "play_live_tv", "close_panel", "memory_write", "pc_delete_test_file"} <= (
-        names
-    )
+    assert {"show_news", "play_live_tv", "close_panel", "memory_write", "pc_delete_test_file",
+            "set_humour"} <= names  # fmt: skip
     assert "pc_list_test_folder" not in names and not any("list_test_folder" in n for n in names)
     assert prompt.TOOL_ACTIONS["memory_write"] == "memory.write"
     assert prompt.TOOL_ACTIONS["pc_delete_test_file"] == "pc.delete_test_file"
+    assert prompt.TOOL_ACTIONS["set_humour"] == "settings.humour"
 
 
 def test_history_is_the_sessions_last_twenty_messages(

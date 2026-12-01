@@ -60,7 +60,10 @@ def dsns() -> Iterator[Dsns]:
 @pytest.fixture(autouse=True)
 def _fresh_state(owner: Conn, core_key: Any) -> Iterator[None]:
     owner.execute("DELETE FROM ops.heartbeat WHERE process = 'brain'")
-    owner.execute("UPDATE ops.brain_reservation SET state = 'RELEASED' WHERE state = 'ACTIVE'")
+    # Every reservation of earlier tests is released, not only the ACTIVE ones: SETTLED and
+    # LAPSED ones count toward today's spend, and early in a month (when the daily ceiling is
+    # the monthly cap over ~30 days) they used to push later tests over it.
+    owner.execute("UPDATE ops.brain_reservation SET state = 'RELEASED' WHERE state <> 'RELEASED'")
     owner.execute(
         "UPDATE ops.brain_budget SET reserved_inr = 0, settled_inr = 0, cap_inr = %s",
         (budget.MONTHLY_CAP_PAISE,),

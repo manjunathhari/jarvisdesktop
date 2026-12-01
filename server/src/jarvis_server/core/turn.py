@@ -21,8 +21,10 @@ One job runs one utterance (`conv.inbound`) through these steps:
    was built with. A refused call is not executed, writes no ACTION chunk, records event
    `policy.refused` (codes only) and is explained once in the reply; the turn goes on. READ_ONLY:
    a signed live ACTION chunk in this reply (`actions.issue_live`). REVERSIBLE (`memory.write`):
-   a STATED entry by the authenticated person. IRREVERSIBLE (`pc.delete_test_file`):
-   `approvals.propose_delete`, which lists the folder and proposes the approval.
+   a STATED entry by the authenticated person; REVERSIBLE (`settings.humour`): the person's
+   humour level, stored on the server (`core.settings`), no action to the node. IRREVERSIBLE
+   (`pc.delete_test_file`): `approvals.propose_delete`, which lists the folder and proposes the
+   approval.
    The Board's tools (slice 1) are READ_ONLY and handled by `_board`: `board_make` queues one
    `board.make` job for the turn and issues nothing; `board_set_state` and `board_focus`
    resolve the panel's handle for the authenticated person, record the state, and issue a live
@@ -94,6 +96,7 @@ from jarvis_server.core import (
     prompt,
     rules,
     sessions,
+    settings,
 )
 from jarvis_server.core import board_node as _board_jobs  # noqa: F401  registers job kinds
 from jarvis_server.core.prompt import TURN_MAX_TOKENS
@@ -139,6 +142,9 @@ NOT_LISTED_TEXT = "I can't find {name} in the test folder."
 NO_LISTING_TEXT = "I couldn't check the test folder just now."
 REMEMBERED_TEXT = "I'll remember that."
 NOT_REMEMBERED_TEXT = "I couldn't remember that."
+# The humour level (brief "butler-humour").
+HUMOUR_SET_TEXT = "Humour at {n} percent, sir."
+HUMOUR_REFUSED_TEXT = "I can only set my humour between 0 and 100 percent."
 # The Board. The reply when the brain queued Board work and said nothing itself.
 BOARD_ACK_TEXT = "On it. I'll put it on the board."
 NO_PANEL_TEXT = "I can't find that panel on the board."
@@ -564,8 +570,13 @@ def _tool(
     assert kind is not None
     if isinstance(decision, NeedsApproval):
         _propose(c, turn, stream, call)
+    elif kind == "settings.humour":
+        _set_humour(c, turn, stream, call)
     elif decision.tier is Tier.REVERSIBLE:
-        _remember(c, turn, stream, call)
+        if kind == "memory.write":
+            _remember(c, turn, stream, call)
+        else:  # a REVERSIBLE kind with no handler here is refused, never stored as a memory
+            _refuse(c, turn, stream, told, "unknown_action", kind, REFUSED_TEXT)
     elif kind in _BOARD_KINDS:
         _board(c, turn, stream, kind, call, told)
     else:
@@ -707,6 +718,26 @@ def _remember(c: psycopg.Connection[Any], turn: _Inbound, stream: _Stream, call:
         stream.say(NOT_REMEMBERED_TEXT)
         return
     stream.say(REMEMBERED_TEXT)
+
+
+def _set_humour(
+    c: psycopg.Connection[Any], turn: _Inbound, stream: _Stream, call: ToolCall
+) -> None:
+    """`settings.humour`: the authenticated person's own humour level, set on the server; no
+    action goes to a node. The event records the number only."""
+    percent = call.args.get("percent")  # the only argument read: the tool takes no other
+    if not settings.valid_humour(percent):
+        log.info("turn %s: settings.humour refused (bad percent)", turn.id)
+        stream.say(HUMOUR_REFUSED_TEXT)
+        return
+    assert isinstance(percent, int)
+    with c.transaction():
+        settings.set_humour(c, turn.person_id, percent)
+        comm.record_event(
+            c, "settings.humour", subject_type="inbound", subject_id=str(turn.id),
+            person_id=turn.person_id, details={"percent": str(percent)},
+        )  # fmt: skip
+    stream.say(HUMOUR_SET_TEXT.format(n=percent))
 
 
 def _settle(

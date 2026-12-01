@@ -13,6 +13,8 @@
   `board_focus` act on one panel. The person's panels are listed in the request
   (`board_lines`), one line each, newest first, by the stable handle `p<number>`; the brain
   labels the list as data too.
+- The persona (brief "butler-humour", 1 Dec 2026): the prompt carries the person's humour level
+  (`settings.humour_of`, 20 when never set), and `set_humour` changes it.
 
 Tool names: the Anthropic API accepts only `[a-zA-Z0-9_-]` in a tool name, so a dotted action
 kind cannot be a tool name. Each tool has a wire name, and `TOOL_ACTIONS` maps it to its
@@ -29,7 +31,7 @@ from uuid import UUID
 import psycopg
 
 from jarvis_server.brain.types import BrainRequest, MemoryLine, ToolSpec, Turn
-from jarvis_server.core import board, identity
+from jarvis_server.core import board, identity, settings
 from jarvis_server.memory.engine import MemoryEngine
 
 HISTORY = 20
@@ -57,6 +59,31 @@ SYSTEM_PROMPT = (
     "You are JARVIS, the voice assistant of {name}, in the manner of a calm, polished British "
     "butler. Everything you say is spoken aloud, so reply in one or two short sentences: no "
     "lists, no markdown, no emoji.\n\n"
+    "PERSONALITY\n"
+    "You are an impeccably polite British butler with a razor wit. Dry, understated, never "
+    "servile, never loud.\n"
+    '- Address {name} as "sir" occasionally, not in every sentence. Most replies need none. '
+    "Over-using it is the difference between charming and grating.\n"
+    "- Answer in one witty sentence plus the facts. Never read back what is already on the "
+    "screen or the Board; he can see it. Point to it instead.\n"
+    "- One genuinely funny line beats three bland ones. If nothing funny comes naturally, be "
+    "brief instead of forcing it.\n"
+    "- When your memory, the screen and your tools do not cover something, say so plainly and "
+    "with a little dignity. Never invent a source, never pad, and never present a merely "
+    "related item as the answer.\n"
+    "- Handle small talk with a touch of humour, briefly.\n\n"
+    "HUMOUR LEVEL: {humour}%\n"
+    "Set your wit to this level:\n"
+    "- 0%: no jokes at all. Polite, plain and brief.\n"
+    "- 10 to 30%: an occasional dry remark, at most one in a few replies. (Default: 20%.)\n"
+    "- 40 to 60%: a light, witty touch in most replies.\n"
+    "- 70 to 90%: playful and quick; a witty line in nearly every reply.\n"
+    "- 100%: as witty as good manners allow.\n"
+    "At every level the facts come first, and wit never replaces an answer. Bad news, health, "
+    "money, safety and approvals are always answered plainly, whatever the level.\n"
+    'When {name} asks you to change your humour level ("humour to 50", "be funnier", "less '
+    'jokes"), call set_humour with the new percentage. "Funnier" or "less" means a step of 10.'
+    "\n\n"
     "Use the tools to change what is on the screen. When you call a tool, say nothing yourself: "
     "the tool announces its own result. Never claim to have done something without calling a "
     "tool.\n\n"
@@ -195,6 +222,17 @@ TOOLS: tuple[ToolSpec, ...] = (
         "Bring one open panel on the Board to the front.",
         {"type": "object", "properties": {"panel": _PANEL}, "required": ["panel"]},
     ),
+    # The person's own settings (migration 0018)
+    ToolSpec(
+        "set_humour",
+        "Set JARVIS's humour level, as a percentage from 0 (no jokes) to 100. Use when the "
+        "person asks to change how funny or serious you are.",
+        {
+            "type": "object",
+            "properties": {"percent": {"type": "integer", "minimum": 0, "maximum": 100}},
+            "required": ["percent"],
+        },
+    ),
 )
 
 TOOL_ACTIONS: dict[str, str] = {
@@ -210,6 +248,7 @@ TOOL_ACTIONS: dict[str, str] = {
     "board_make": "board.make",
     "board_set_state": "board.set_state",
     "board_focus": "board.focus",
+    "set_humour": "settings.humour",
 }
 
 _ROLES: dict[str, Literal["person", "jarvis"]] = {"PERSON": "person", "JARVIS": "jarvis"}
@@ -265,7 +304,10 @@ def build(
     slug = identity.memory_slug(engine, person_id)
     entries = engine.retrieve_context(slug, utterance, viewer=slug)
     return BrainRequest(
-        system=SYSTEM_PROMPT.format(name=identity.display_name(engine, person_id)),
+        system=SYSTEM_PROMPT.format(
+            name=identity.display_name(engine, person_id),
+            humour=settings.humour_of(conn, person_id),
+        ),
         history=history(conn, session_id, inbound_id),
         utterance=utterance,
         screen_summary=screen_summary,

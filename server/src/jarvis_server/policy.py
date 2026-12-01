@@ -42,8 +42,8 @@ class Tier(StrEnum):
     IRREVERSIBLE = "IRREVERSIBLE"
 
 
-# §9.1, exactly, and the Board's five kinds (R12-39). `screen.*` is every `screen.<name>` kind.
-# Anything else is refused.
+# §9.1, exactly, the Board's five kinds (R12-39) and `settings.humour`. `screen.*` is every
+# `screen.<name>` kind. Anything else is refused.
 TIERS: Mapping[str, Tier] = MappingProxyType(
     {
         "module.news": Tier.READ_ONLY,
@@ -60,11 +60,15 @@ TIERS: Mapping[str, Tier] = MappingProxyType(
         "board.set_state": Tier.READ_ONLY,
         "board.focus": Tier.READ_ONLY,
         "board.working": Tier.READ_ONLY,
+        # The person's own humour level (brief "butler-humour"): stored on the server, and
+        # set again by asking, so REVERSIBLE.
+        "settings.humour": Tier.REVERSIBLE,
     }
 )
 
 # Which node kinds can run a kind (§9.2 step 2). The desktop runs the modules, the screen and
-# the test folder; `memory.write` runs on the server for whichever node the person spoke on.
+# the test folder; `memory.write` and `settings.humour` run on the server for whichever node the
+# person spoke on.
 _NODE_KINDS: Mapping[str, frozenset[str]] = MappingProxyType(
     {
         "module.news": frozenset({"DESKTOP"}),
@@ -79,6 +83,7 @@ _NODE_KINDS: Mapping[str, frozenset[str]] = MappingProxyType(
         "board.set_state": frozenset({"DESKTOP"}),
         "board.focus": frozenset({"DESKTOP"}),
         "board.working": frozenset({"DESKTOP"}),
+        "settings.humour": frozenset({"DESKTOP", "PHONE"}),
     }
 )
 
