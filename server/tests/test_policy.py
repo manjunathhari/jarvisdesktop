@@ -111,6 +111,8 @@ def test_tier_table_exact() -> None:
         "board.set_state": Tier.READ_ONLY,
         "board.focus": Tier.READ_ONLY,
         "board.working": Tier.READ_ONLY,
+        # The person's own humour level (brief "butler-humour").
+        "settings.humour": Tier.REVERSIBLE,
     }
     with pytest.raises(TypeError):
         policy.TIERS["shell.run"] = Tier.READ_ONLY  # type: ignore[index]
@@ -170,6 +172,10 @@ def test_checks_in_order(
         Refuse("node_kind_not_allowed")
     )
     assert _decide(app, person, session, phone, "memory.write", node_kind="PHONE") == Allow(
+        Tier.REVERSIBLE
+    )
+    assert _decide(app, person, session, node, "settings.humour") == Allow(Tier.REVERSIBLE)
+    assert _decide(app, person, session, phone, "settings.humour", node_kind="PHONE") == Allow(
         Tier.REVERSIBLE
     )
     # 3. Purpose: the person's own open session only.
